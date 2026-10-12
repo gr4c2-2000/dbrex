@@ -14,6 +14,8 @@
 import type { HostMessage, Lane, ViewDefinition, WebviewMessage } from '../src/webviewProtocol';
 import { WEBVIEW_PROTOCOL } from '../src/webviewProtocol';
 import { buildSandboxDocument } from '../src/sandboxDocument';
+import { cellText, copyText } from '../src/cellValue';
+import { openValueModal } from './valueModal';
 
 declare function acquireVsCodeApi(): { postMessage(message: WebviewMessage): void };
 
@@ -366,6 +368,12 @@ function body(): HTMLElement {
   table.append(thead, tbody);
   wrapper.append(table);
   wrapper.addEventListener('scroll', () => paintRows());
+  // One strip for the whole grid, moved to the cell under the pointer. A pair
+  // of buttons per cell would be some hundreds of elements rebuilt on every
+  // scroll tick, for two that are ever visible.
+  wrapper.addEventListener('mouseover', event => placeCellActions(event.target));
+  wrapper.addEventListener('mouseleave', () => actionsEl?.remove());
+  actionsEl = undefined;
   scroller = wrapper;
   return wrapper;
 }
@@ -388,21 +396,19 @@ function paintRows(): void {
   for (let index = first; index < last; index++) {
     const row = rowAt(index);
     const tr = document.createElement('tr');
+    // The cell actions work from indices rather than from a captured value, so
+    // a row that is repainted under the pointer cannot hand the inspector a
+    // value from a page that has since been dropped.
+    tr.dataset.row = String(index);
     for (let column = 0; column < state.columns.length; column++) {
       const td = document.createElement('td');
       if (row === undefined) {
         td.textContent = '';
       } else {
         const value = row[column];
-        if (value === null || value === undefined) {
-          td.className = 'null';
-          td.textContent = 'NULL';
-        } else if (typeof value === 'number') {
-          td.className = 'num';
-          td.textContent = String(value);
-        } else {
-          td.textContent = typeof value === 'object' ? JSON.stringify(value) : String(value);
-        }
+        if (value === null || value === undefined) td.className = 'null';
+        else if (typeof value === 'number') td.className = 'num';
+        td.textContent = cellText(value);
         td.title = td.textContent;
       }
       tr.append(td);
@@ -424,6 +430,146 @@ function request(first: number, last: number): void {
     state.requested.add(page);
     vscode.postMessage({ type: 'requestRows', lane: shown, offset: page * PAGE, limit: PAGE });
   }
+}
+
+// ----------------------------------------------------------- cell actions
+
+/**
+ * The buttons that appear at the edge of the cell under the pointer.
+ *
+ * A cell is a single ellipsised line, so a value longer than the column was
+ * unreadable and — because the text does not wrap and cannot be selected out of
+ * an overflowing cell — uncopyable. Copy takes it; the second button opens the
+ * inspector, which is the only way to read a struct.
+ *
+ * The strip lives in the scroll wrapper rather than inside the cell: a cell
+ * clips its overflow, and in a narrow column the buttons would be clipped with
+ * it. Positioned in the wrapper's coordinates it may overhang, and it scrolls
+ * with the row it belongs to.
+ */
+let actionsEl: HTMLElement | undefined;
+
+function placeCellActions(target: EventTarget | null): void {
+  if (!(target instanceof Element)) return;
+  // Moving onto the buttons themselves must not reposition them away.
+  if (target.closest('.cell-actions')) return;
+
+  const td = target.closest('td');
+  if (!(td instanceof HTMLTableCellElement) || !scroller) return;
+  const tr = td.parentElement;
+  if (!(tr instanceof HTMLTableRowElement)) return;
+
+  const row = Number(tr.dataset.row);
+  if (!Number.isInteger(row)) return;
+  // A row whose page has not arrived has nothing to copy or inspect yet.
+  if (rowAt(row) === undefined) return;
+
+  const strip = cellActions();
+  strip.dataset.row = String(row);
+  strip.dataset.column = String(td.cellIndex);
+  scroller.append(strip);
+
+  // Measured after it is in the document: its width depends on the font the
+  // editor is using, and right-aligning it needs that width.
+  const wrapper = scroller.getBoundingClientRect();
+  const cell = td.getBoundingClientRect();
+  strip.style.top = `${cell.top - wrapper.top + scroller.scrollTop}px`;
+  strip.style.left =
+    `${cell.right - wrapper.left + scroller.scrollLeft - strip.offsetWidth}px`;
+}
+
+function cellActions(): HTMLElement {
+  if (actionsEl) return actionsEl;
+
+  const el = document.createElement('div');
+  el.className = 'cell-actions';
+
+  const act = (label: string, icon: SVGSVGElement, run: (value: unknown, column: number, row: number) => void): HTMLButtonElement => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.append(icon);
+    button.addEventListener('click', event => {
+      // The grid is a table, not a form: a click here must not scroll it or
+      // move the selection.
+      event.preventDefault();
+      event.stopPropagation();
+      const row = Number(el.dataset.row);
+      const column = Number(el.dataset.column);
+      const values = rowAt(row);
+      if (values === undefined) return;
+      run(values[column], column, row);
+    });
+    return button;
+  };
+
+  el.append(
+    act('Copy value', copyIcon(), value => copyToClipboard(copyText(value))),
+    act('Inspect value', expandIcon(), (value, column, row) => openValueModal({
+      column: state.columns[column]?.name ?? `column ${column + 1}`,
+      type: state.columns[column]?.type ?? '',
+      row,
+      value,
+      copy: copyToClipboard,
+    })),
+  );
+
+  actionsEl = el;
+  return el;
+}
+
+/** Copy, and say so: the host writes the clipboard in silence. */
+function copyToClipboard(text: string): void {
+  vscode.postMessage({ type: 'copy', text });
+  toast(text === '' ? 'Copied nothing — the value is NULL' : 'Copied');
+}
+
+let toastTimer: number | undefined;
+
+function toast(text: string): void {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = text;
+  document.querySelector('.toast')?.remove();
+  document.body.append(el);
+  if (toastTimer !== undefined) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.remove(), 1400);
+}
+
+function icon(paths: readonly string[]): SVGSVGElement {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+/**
+ * Two sheets, one behind the other.
+ *
+ * Drawn here rather than taken from the icon font: a webview has no codicons
+ * unless the font is shipped into it, and two paths cost less than a font does.
+ */
+function copyIcon(): SVGSVGElement {
+  return icon([
+    'M5 1h7v9h-1.5V2.5H5V1z',
+    'M3 4h6.5v10.5H3V4zm1.5 1.5v7.5h3.5V5.5H4.5z',
+  ]);
+}
+
+/** A box with its corners pulled apart: the value, opened up. */
+function expandIcon(): SVGSVGElement {
+  return icon([
+    'M2 2h5v1.5H4.56l3 3L6.5 7.56l-3-3V7H2V2z',
+    'M14 14H9v-1.5h2.44l-3-3L9.5 8.44l3 3V9H14v5z',
+  ]);
 }
 
 // ------------------------------------------------------------------- views

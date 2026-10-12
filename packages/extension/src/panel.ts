@@ -246,6 +246,82 @@ td.null { opacity: .45; font-style: italic; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
 tr:hover td { background: var(--vscode-list-hoverBackground); }
 .pad { height: 0; }
+
+/* The per-cell actions. Placed in the scroll wrapper, so a narrow column does
+   not clip them; shown only while the pointer is in the grid. */
+.cell-actions {
+  position: absolute; z-index: 2; display: flex; gap: 1px;
+  padding: 1px; border-radius: 2px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  box-shadow: 0 0 0 1px var(--vscode-widget-border, var(--vscode-panel-border));
+}
+.cell-actions button {
+  background: transparent; color: var(--vscode-foreground);
+  padding: 1px 3px; display: flex; align-items: center; opacity: .75;
+}
+.cell-actions button:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
+.icon { width: 13px; height: 13px; fill: currentColor; }
+
+.toast {
+  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+  padding: 4px 12px; border-radius: 3px; font-size: 12px; z-index: 20;
+  color: var(--vscode-notifications-foreground, var(--vscode-foreground));
+  background: var(--vscode-notifications-background, var(--vscode-editorWidget-background));
+  box-shadow: 0 0 0 1px var(--vscode-widget-border, var(--vscode-panel-border));
+}
+
+/* The value inspector. */
+.modal-overlay {
+  position: fixed; inset: 0; z-index: 10; display: flex;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(0, 0, 0, .45);
+}
+.modal {
+  display: flex; flex-direction: column; width: min(900px, 100%); max-height: 100%;
+  border-radius: 4px; overflow: hidden;
+  color: var(--vscode-editor-foreground);
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  box-shadow: 0 0 0 1px var(--vscode-widget-border, var(--vscode-panel-border)), 0 8px 24px rgba(0, 0, 0, .35);
+}
+.modal-header {
+  display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
+  padding: 8px 10px; border-bottom: 1px solid var(--vscode-panel-border);
+}
+.modal-title { display: flex; align-items: baseline; gap: 8px; overflow: hidden; }
+.modal-column {
+  font-family: var(--vscode-editor-font-family); font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.modal-body {
+  flex: 1 1 auto; overflow: auto; padding: 10px 12px;
+  font-family: var(--vscode-editor-font-family); font-size: 12px;
+  /* The point of the whole thing: here the value can be selected. */
+  user-select: text;
+}
+.modal-body:focus { outline: none; }
+.muted { opacity: .6; font-family: var(--vscode-font-family); font-size: 11px; }
+.raw { margin: 0; white-space: pre-wrap; word-break: break-word; }
+
+.tree summary {
+  cursor: pointer; list-style: none; padding: 1px 0;
+  display: flex; align-items: baseline; gap: 6px;
+}
+.tree summary::before {
+  content: '▸'; opacity: .6; font-size: 9px; width: 9px; flex: 0 0 auto;
+}
+.tree details[open] > summary::before { content: '▾'; }
+.tree summary:hover { background: var(--vscode-list-hoverBackground); }
+.tree .children { padding-left: 15px; border-left: 1px solid var(--vscode-panel-border); margin-left: 4px; }
+.tree .leaf { display: flex; align-items: baseline; gap: 6px; padding: 1px 0 1px 15px; }
+.tree .leaf-block { flex-direction: column; }
+.tree .key { color: var(--vscode-symbolIcon-propertyForeground, var(--vscode-foreground)); }
+.tree .key::after { content: ':'; opacity: .5; }
+.tree .val { word-break: break-word; }
+.tree .val.string { color: var(--vscode-debugTokenExpression-string, var(--vscode-charts-orange)); }
+.tree .val.number { color: var(--vscode-debugTokenExpression-number, var(--vscode-charts-green)); }
+.tree .val.boolean { color: var(--vscode-debugTokenExpression-boolean, var(--vscode-charts-blue)); }
+.tree .val.null { opacity: .5; font-style: italic; }
+.tree .val.block { margin: 2px 0 4px; white-space: pre-wrap; align-self: stretch; }
 .message { padding: 16px; }
 .message.error { color: var(--vscode-errorForeground); }
 .hint { opacity: .8; margin-top: 6px; }
