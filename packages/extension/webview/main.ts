@@ -15,6 +15,7 @@ import type { HostMessage, Lane, ViewDefinition, WebviewMessage } from '../src/w
 import { WEBVIEW_PROTOCOL } from '../src/webviewProtocol';
 import { buildSandboxDocument } from '../src/sandboxDocument';
 import { cellText, copyText } from '../src/cellValue';
+import { MARK_COLORS, markClass, swatchClass } from '../src/marks';
 import { openValueModal } from './valueModal';
 
 declare function acquireVsCodeApi(): { postMessage(message: WebviewMessage): void };
@@ -42,6 +43,14 @@ interface State {
    * nothing to measure before that.
    */
   widths?: readonly number[] | undefined;
+  /**
+   * Rows the user has marked, by row index, to the colour they chose.
+   *
+   * Kept here rather than on the row element because a row element lives only
+   * as long as it is on screen — which is precisely the span a mark has to
+   * outlast.
+   */
+  marks: Map<number, number>;
   status: 'idle' | 'running' | 'ready' | 'failed';
   message?: string | undefined;
   hint?: string | undefined;
@@ -60,6 +69,7 @@ function freshState(): State {
     active: 'table',
     pages: new Map(),
     requested: new Set(),
+    marks: new Map(),
     status: 'idle',
     progressRows: 0,
   };
@@ -233,6 +243,7 @@ function apply(message: HostMessage): void {
       target.pages = new Map();
       target.requested = new Set();
       target.widths = undefined;
+      target.marks = new Map();
       if (target.active !== 'table' && !message.views.some(v => v.name === target.active)) {
         target.active = 'table';
       }
@@ -331,6 +342,7 @@ function body(): HTMLElement {
   tableEl = undefined;
   colgroupEl = undefined;
   actionsEl = undefined;
+  closePalette();
 
   if (state.status === 'failed') {
     const el = document.createElement('div');
@@ -401,7 +413,9 @@ function body(): HTMLElement {
   // of buttons per cell would be some hundreds of elements rebuilt on every
   // scroll tick, for two that are ever visible.
   wrapper.addEventListener('mouseover', event => placeCellActions(event.target));
-  wrapper.addEventListener('mouseleave', () => actionsEl?.remove());
+  // The strip stays while its palette is open, which is the one case where the
+  // pointer legitimately leaves the grid on its way to a button.
+  wrapper.addEventListener('mouseleave', () => { if (!paletteEl) actionsEl?.remove(); });
   scroller = wrapper;
   return wrapper;
 }
@@ -430,6 +444,8 @@ function paintRows(): void {
     // a row that is repainted under the pointer cannot hand the inspector a
     // value from a page that has since been dropped.
     tr.dataset.row = String(index);
+    const mark = state.marks.get(index);
+    if (mark !== undefined) tr.className = markClass(mark);
     for (let column = 0; column < state.columns.length; column++) {
       const td = document.createElement('td');
       if (row === undefined) {
@@ -623,8 +639,12 @@ function placeCellActions(target: EventTarget | null): void {
   if (rowAt(row) === undefined) return;
 
   const strip = cellActions();
+  // The palette belongs to the row it was opened on; moving the strip off that
+  // row would leave it pointing at one the user is no longer looking at.
+  if (strip.dataset.row !== String(row)) closePalette();
   strip.dataset.row = String(row);
   strip.dataset.column = String(td.cellIndex);
+  strip.dispatchEvent(new Event('dbrex-row'));
   scroller.append(strip);
 
   // Measured after it is in the document: its width depends on the font the
@@ -663,6 +683,7 @@ function cellActions(): HTMLElement {
   };
 
   el.append(
+    markButton(el),
     act('Copy value', copyIcon(), value => copyToClipboard(copyText(value))),
     act('Inspect value', expandIcon(), (value, column, row) => openValueModal({
       column: state.columns[column]?.name ?? `column ${column + 1}`,
@@ -675,6 +696,105 @@ function cellActions(): HTMLElement {
 
   actionsEl = el;
   return el;
+}
+
+/**
+ * The mark button, and the palette it opens.
+ *
+ * A wide result is read by scrolling sideways, and the row being read in the
+ * last column is not the row you come back to in the first one. Marking it
+ * keeps it findable for the length of that trip.
+ *
+ * The button shows the row's current colour, so the strip answers "is this one
+ * marked, and which" without being clicked.
+ */
+function markButton(strip: HTMLElement): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.title = 'Mark this row';
+  button.setAttribute('aria-label', 'Mark this row');
+
+  const dot = document.createElement('span');
+  dot.className = 'mark-dot';
+  button.append(dot);
+
+  button.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    const row = Number(strip.dataset.row);
+    if (!Number.isInteger(row)) return;
+    if (paletteEl) closePalette();
+    else openPalette(strip, row);
+  });
+
+  // Painted when the strip is placed, because that is when the row is known.
+  strip.addEventListener('dbrex-row', () => {
+    const mark = state.marks.get(Number(strip.dataset.row));
+    dot.className = mark === undefined ? 'mark-dot' : `mark-dot ${swatchClass(mark)}`;
+  });
+
+  return button;
+}
+
+let paletteEl: HTMLElement | undefined;
+let paletteDismiss: ((event: MouseEvent) => void) | undefined;
+
+function openPalette(strip: HTMLElement, row: number): void {
+  if (!scroller) return;
+
+  const el = document.createElement('div');
+  el.className = 'palette';
+
+  const choose = (mark: number | undefined): void => {
+    if (mark === undefined) state.marks.delete(row);
+    else state.marks.set(row, mark);
+    closePalette();
+    paintRows();
+    // The strip survives the repaint, so its dot has to be told as well.
+    strip.dispatchEvent(new Event('dbrex-row'));
+  };
+
+  const current = state.marks.get(row);
+  MARK_COLORS.forEach((color, index) => {
+    const swatch = document.createElement('button');
+    swatch.type = 'button';
+    swatch.className = swatchClass(index);
+    swatch.title = `Mark ${color}`;
+    swatch.setAttribute('aria-pressed', String(current === index));
+    swatch.addEventListener('click', () => choose(index));
+    el.append(swatch);
+  });
+
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.className = 'clear';
+  clear.title = 'Remove the mark';
+  clear.addEventListener('click', () => choose(undefined));
+  el.append(clear);
+
+  scroller.append(el);
+  const wrapper = scroller.getBoundingClientRect();
+  const anchor = strip.getBoundingClientRect();
+  el.style.top = `${anchor.bottom - wrapper.top + scroller.scrollTop + 2}px`;
+  // Kept inside the visible width: a palette opening off the right edge of a
+  // scrolled grid is a palette nobody can click.
+  const left = anchor.right - wrapper.left + scroller.scrollLeft - el.offsetWidth;
+  el.style.left = `${Math.max(scroller.scrollLeft + 2, left)}px`;
+
+  paletteEl = el;
+  // Anywhere else — another cell, the toolbar, the page — closes it.
+  paletteDismiss = (event: MouseEvent) => {
+    if (event.target instanceof Node && el.contains(event.target)) return;
+    closePalette();
+  };
+  document.addEventListener('mousedown', paletteDismiss, true);
+}
+
+function closePalette(): void {
+  if (paletteDismiss) document.removeEventListener('mousedown', paletteDismiss, true);
+  paletteDismiss = undefined;
+  paletteEl?.remove();
+  paletteEl = undefined;
 }
 
 /** Copy, and say so: the host writes the clipboard in silence. */

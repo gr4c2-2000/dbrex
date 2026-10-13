@@ -21,6 +21,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
 import type { Column, QueryStats } from '@dbrex/core';
+import { markRules } from './marks';
 import {
   WEBVIEW_PROTOCOL,
   type HostMessage,
@@ -183,7 +184,8 @@ export class ResultsPanel {
   connect-src 'none';
 ">
 <title>DbRex Results</title>
-<style nonce="${nonce}">${STYLE}</style>
+<style nonce="${nonce}">${STYLE}
+${markRules()}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -261,6 +263,29 @@ tr:hover td { background: var(--vscode-list-hoverBackground); }
 }
 .cell-actions button:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
 .icon { width: 13px; height: 13px; fill: currentColor; }
+
+/* The row mark and its palette. */
+.cell-actions .mark-dot {
+  width: 11px; height: 11px; border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--vscode-foreground);
+}
+.palette {
+  position: absolute; z-index: 3; display: flex; gap: 3px;
+  padding: 4px; border-radius: 3px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  box-shadow: 0 0 0 1px var(--vscode-widget-border, var(--vscode-panel-border)), 0 2px 8px rgba(0, 0, 0, .35);
+}
+.palette button {
+  width: 15px; height: 15px; padding: 0; border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--vscode-widget-border, var(--vscode-panel-border));
+}
+.palette button:hover { outline: 1px solid var(--vscode-focusBorder); }
+.palette button[aria-pressed="true"] { outline: 2px solid var(--vscode-focusBorder); }
+.palette .clear { position: relative; background: transparent; color: var(--vscode-foreground); }
+.palette .clear::after {
+  content: '×'; position: absolute; inset: 0; display: flex;
+  align-items: center; justify-content: center; font-size: 12px; line-height: 1;
+}
 
 .toast {
   position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
