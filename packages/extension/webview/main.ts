@@ -35,6 +35,13 @@ interface State {
   active: string;
   pages: Map<number, readonly (readonly unknown[])[]>;
   requested: Set<number>;
+  /**
+   * Column widths in pixels, measured once and then never again.
+   *
+   * Undefined until the first page of this result has arrived; there is
+   * nothing to measure before that.
+   */
+  widths?: readonly number[] | undefined;
   status: 'idle' | 'running' | 'ready' | 'failed';
   message?: string | undefined;
   hint?: string | undefined;
@@ -225,6 +232,7 @@ function apply(message: HostMessage): void {
       target.views = message.views;
       target.pages = new Map();
       target.requested = new Set();
+      target.widths = undefined;
       if (target.active !== 'table' && !message.views.some(v => v.name === target.active)) {
         target.active = 'table';
       }
@@ -251,6 +259,8 @@ let scroller: HTMLDivElement | undefined;
 let tbody: HTMLTableSectionElement | undefined;
 let topPad: HTMLTableRowElement | undefined;
 let bottomPad: HTMLTableRowElement | undefined;
+let tableEl: HTMLTableElement | undefined;
+let colgroupEl: HTMLElement | undefined;
 
 function render(): void {
   app.replaceChildren(laneBar(), bar(), body());
@@ -315,6 +325,13 @@ function bar(): HTMLElement {
 }
 
 function body(): HTMLElement {
+  // Every element the table paints through is about to be replaced. Holding a
+  // reference to the one that just left the document is how a later paint ends
+  // up styling a node nobody can see.
+  tableEl = undefined;
+  colgroupEl = undefined;
+  actionsEl = undefined;
+
   if (state.status === 'failed') {
     const el = document.createElement('div');
     el.className = 'message error';
@@ -345,6 +362,17 @@ function body(): HTMLElement {
   const wrapper = document.createElement('div');
   wrapper.className = 'scroll';
   const table = document.createElement('table');
+  tableEl = table;
+
+  // A column of its own per column, so a width can be set once and then left
+  // alone. Widths arrive with the first page; until then the table lays itself
+  // out, which is harmless because it has no rows yet.
+  colgroupEl = document.createElement('colgroup');
+  for (let index = 0; index < state.columns.length; index++) {
+    colgroupEl.append(document.createElement('col'));
+  }
+  table.append(colgroupEl);
+
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
 
@@ -366,6 +394,7 @@ function body(): HTMLElement {
   bottomPad.className = 'pad';
 
   table.append(thead, tbody);
+  applyWidths();
   wrapper.append(table);
   wrapper.addEventListener('scroll', () => paintRows());
   // One strip for the whole grid, moved to the cell under the pointer. A pair
@@ -373,7 +402,6 @@ function body(): HTMLElement {
   // scroll tick, for two that are ever visible.
   wrapper.addEventListener('mouseover', event => placeCellActions(event.target));
   wrapper.addEventListener('mouseleave', () => actionsEl?.remove());
-  actionsEl = undefined;
   scroller = wrapper;
   return wrapper;
 }
@@ -381,6 +409,8 @@ function body(): HTMLElement {
 /** Draw only the rows the viewport can show, and ask for the pages behind them. */
 function paintRows(): void {
   if (!tbody || !scroller || !topPad || !bottomPad) return;
+
+  if (state.widths === undefined && measureWidths()) applyWidths();
 
   const viewportRows = Math.ceil(scroller.clientHeight / ROW_HEIGHT) + OVERSCAN * 2;
   const first = Math.max(0, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN);
@@ -430,6 +460,134 @@ function request(first: number, last: number): void {
     state.requested.add(page);
     vscode.postMessage({ type: 'requestRows', lane: shown, offset: page * PAGE, limit: PAGE });
   }
+}
+
+// --------------------------------------------------------- column widths
+
+/**
+ * Why a column is measured once and then frozen.
+ *
+ * Only the rows in view exist in the DOM, so letting the browser lay the table
+ * out means laying it out from whatever page happens to be loaded. Scroll a
+ * page in and every column is sized again from different text: the whole grid
+ * shifts sideways mid-scroll, and the column under the pointer is no longer the
+ * column that was under it a moment ago.
+ *
+ * So the widths come from the first page to arrive and never change again.
+ * Later rows that are wider are ellipsised — which is what the inspector is
+ * for — and the grid stays where the user left it.
+ */
+const COLUMN_PADDING = 22;
+const MIN_COLUMN = 56;
+const MAX_COLUMN = 480;
+/** Rows sampled for the measurement. The first page is 500; a fifth of it settles the width. */
+const SAMPLE_ROWS = 100;
+/** Longest strings per column actually passed to the type setter. */
+const SAMPLE_WIDEST = 3;
+/** No point measuring a 100KB payload against a 480px cap. */
+const SAMPLE_CHARS = 200;
+
+function measureWidths(): boolean {
+  const rows = firstLoadedPage();
+  if (rows === undefined) return false;
+
+  const measure = textMeasurer();
+  if (measure === undefined) return false;
+
+  const widths = state.columns.map((column, index) => {
+    // The header is a floor, not an afterthought: a column named longer than
+    // anything in it still has to be readable.
+    let width = measure(`${column.name}  ${column.type}`);
+    for (const text of widest(rows, index)) width = Math.max(width, measure(text));
+    return Math.min(MAX_COLUMN, Math.max(MIN_COLUMN, Math.ceil(width) + COLUMN_PADDING));
+  });
+
+  state.widths = widths;
+  return true;
+}
+
+function firstLoadedPage(): readonly (readonly unknown[])[] | undefined {
+  // Normally page zero, but a result opened by a jump into the middle should
+  // measure from what it actually has rather than wait.
+  const pages = [...state.pages.keys()].sort((a, b) => a - b);
+  for (const page of pages) {
+    const rows = state.pages.get(page);
+    if (rows !== undefined && rows.length > 0) return rows;
+  }
+  return undefined;
+}
+
+/**
+ * The few longest values in a column, as text.
+ *
+ * Character count picks the candidates and the font decides between them: in a
+ * proportional font the longest string is not always the widest one, and
+ * measuring every sampled cell to find that out costs far more than measuring
+ * three.
+ */
+function widest(rows: readonly (readonly unknown[])[], column: number): string[] {
+  const found: string[] = [];
+  const limit = Math.min(rows.length, SAMPLE_ROWS);
+  for (let index = 0; index < limit; index++) {
+    const value = rows[index]?.[column];
+    if (value === null || value === undefined) continue;
+    const text = cellText(value).slice(0, SAMPLE_CHARS);
+    if (found.length < SAMPLE_WIDEST) {
+      found.push(text);
+      found.sort((a, b) => b.length - a.length);
+    } else if (text.length > (found[SAMPLE_WIDEST - 1]?.length ?? 0)) {
+      found[SAMPLE_WIDEST - 1] = text;
+      found.sort((a, b) => b.length - a.length);
+    }
+  }
+  return found;
+}
+
+let measurer: ((text: string) => number) | undefined;
+
+/**
+ * Measure text in the font the grid is actually drawn in.
+ *
+ * Taken from a rendered cell rather than from the stylesheet: the editor's font
+ * family and size are settings, and guessing them produces columns that are
+ * narrow in exactly the configuration that is not yours.
+ */
+function textMeasurer(): ((text: string) => number) | undefined {
+  if (measurer) return measurer;
+
+  const sample = tableEl?.querySelector('th');
+  if (!sample) return undefined;
+  const style = getComputedStyle(sample);
+  const context = document.createElement('canvas').getContext('2d');
+  if (!context) return undefined;
+
+  context.font = `${style.fontSize} ${style.fontFamily}`;
+  measurer = text => context.measureText(text).width;
+  return measurer;
+}
+
+/**
+ * Hand the widths to the table.
+ *
+ * `table-layout: fixed` is the half that makes them stick: without it the
+ * browser treats a column width as a suggestion and widens the column anyway
+ * for content that does not fit.
+ */
+function applyWidths(): void {
+  const widths = state.widths;
+  if (!tableEl || !colgroupEl || widths === undefined) return;
+
+  const cols = colgroupEl.children;
+  let total = 0;
+  for (let index = 0; index < cols.length; index++) {
+    const width = widths[index];
+    if (width === undefined) continue;
+    (cols[index] as HTMLElement).style.width = `${width}px`;
+    total += width;
+  }
+
+  tableEl.style.tableLayout = 'fixed';
+  tableEl.style.width = `${total}px`;
 }
 
 // ----------------------------------------------------------- cell actions
