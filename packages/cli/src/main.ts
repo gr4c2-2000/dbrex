@@ -23,6 +23,7 @@ import { configDir, daemonPath, socketPath } from './paths';
 import { FORMATS, defaultFormat, isFormat, render, type Format } from './format';
 import { askHidden, askSecret } from './prompt';
 import { runShell } from './shell';
+import { installAerospike } from './aerospike';
 import { installDuckDB } from './duckdb';
 import {
   bundleDir,
@@ -50,6 +51,7 @@ const USAGE = `dbrex ${VERSION}
   dbrex results [n]                  recent stored results
   dbrex install                     put the dbrex command on PATH
   dbrex install-duckdb              add DuckDB, needed to query object stores
+  dbrex install-aerospike           add the Aerospike client, needed to read records
   dbrex mcp                          serve MCP over stdio (for AI agents)
   dbrex stop                         stop the daemon
 
@@ -116,6 +118,10 @@ async function run(
 
   if (command === 'install-duckdb') {
     return installDuckDB(configDir());
+  }
+
+  if (command === 'install-aerospike') {
+    return installAerospike(configDir());
   }
 
   // Before the daemon is reached for: installing is what someone does when

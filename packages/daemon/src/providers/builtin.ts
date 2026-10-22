@@ -7,6 +7,7 @@
  */
 
 import type { Provider } from '@dbrex/core';
+import { aerospikeProvider } from './aerospike';
 import { clickhouseProvider } from './clickhouse';
 import { dirProvider } from './dir';
 import { elasticsearchProvider } from './elasticsearch';
@@ -27,6 +28,7 @@ export function builtinProviders(): Provider[] {
     s3Provider,
     kafkaProvider,
     elasticsearchProvider,
+    aerospikeProvider,
     dirProvider,
   ];
 }

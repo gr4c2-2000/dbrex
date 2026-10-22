@@ -100,6 +100,7 @@ dbrex unlock                       unlock the secret vault for this daemon
 dbrex set-password <conn>          store a password for a connection
 dbrex results [n]                  recent stored results
 dbrex install-duckdb               add DuckDB, needed to query object stores
+dbrex install-aerospike            add the Aerospike client, needed to read records
 dbrex mcp                          serve MCP over stdio (for AI agents)
 dbrex stop                         stop the daemon
 ```
@@ -499,6 +500,82 @@ what a `GROUP BY` needs.
 
 Elasticsearch SQL is a small dialect: no joins, and one index or pattern per
 statement. A statement it rejects comes back with the engine's own reason.
+
+### Aerospike
+
+Aerospike has no query language to expose. The wire protocol offers key reads,
+scans and secondary-index queries — operations, not a language — and AQL is a
+separate binary speaking a dialect only it understands. So a set becomes a
+table and DuckDB runs the statement, which is the same arrangement the Kafka
+section describes, for the same reason: joins, aggregates and window functions
+then work on data the engine itself cannot group.
+
+```json
+{
+  "name": "profiles",
+  "kind": "aerospike",
+  "secret": { "from": "vault" },
+  "options": {
+    "host": "aerospike.example",
+    "port": 3000,
+    "namespace": "test",
+    "sampleRecords": 1000
+  }
+}
+```
+
+Leave `user` out for a Community cluster: it has no security at all, and
+prompting for a password it would ignore teaches people to type one. Set it on
+an Enterprise cluster with security enabled and the password comes from the
+vault.
+
+A bare name is a set in the connection's `namespace`; a set anywhere else is
+written `"namespace.set"`, quoted, because the dot would otherwise read as a
+schema.
+
+```sql
+SELECT _pk, name, age
+FROM demo
+WHERE age > 30
+ORDER BY age DESC
+LIMIT 100
+```
+
+Every row carries four columns the cluster keeps about the record: `_digest`
+always, `_gen` and `_ttl` always, and `_pk` only when the record was written
+with `send_key`. A null there is a fact about the write, not about the record.
+Bins keep their own names; a blob bin arrives base64-encoded and a map bin as a
+struct, because a `Buffer` and a `Map` do not survive the trip through JSON as
+themselves.
+
+**The scan is the thing to be careful with.** A statement reads a bounded
+window — `sampleRecords` per set, default 1000 — but the cluster walks the
+whole set server side to produce it, however few records are kept. On a
+production namespace set `sampleRecords` deliberately and expect the first
+query against a large set to cost the cluster real work. The window has no
+order either: a scan returns records as partitions give them up, so "the first
+thousand" is not "the newest thousand".
+
+Two parts are needed and they arrive separately. Browsing — namespaces, sets,
+bins, secondary indexes — runs on the info protocol, which is a socket and some
+string splitting, so the tree works the moment the connection is added. Reading
+records needs the native client:
+
+```
+dbrex install-aerospike
+```
+
+**On bins.** Server 7.0 removed bin-name tracking along with bin quotas, so a
+current cluster cannot list the bins of a namespace at all — the `bins` info
+command answers `ERROR:4:unrecognized command`. The tree falls back to the bins
+named by secondary indexes, which is real but partial, and says so rather than
+showing an empty list that would read as "this set has no bins". Run the set's
+statement to see what records actually carry.
+
+**On tunnels.** The seed node is reached through an SSH tunnel if one is
+configured, but the client then asks the cluster for its peers and connects to
+those directly. A tunnelled Aerospike works for browsing and for a single-node
+cluster; anything larger needs every node reachable.
 
 ### A connection the file carries itself
 
