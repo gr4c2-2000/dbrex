@@ -338,3 +338,4 @@ export async function connectionFor(
 }
 
 export { ensureDaemon, isListening, type SpawnOptions } from './spawn';
+export * from './supervise';

@@ -24,6 +24,7 @@ import { FORMATS, defaultFormat, isFormat, render, type Format } from './format'
 import { askHidden, askSecret } from './prompt';
 import { runShell } from './shell';
 import { installAerospike } from './aerospike';
+import { health, restart, watch } from './supervise';
 import { installDuckDB } from './duckdb';
 import {
   bundleDir,
@@ -53,6 +54,9 @@ const USAGE = `dbrex ${VERSION}
   dbrex install-duckdb              add DuckDB, needed to query object stores
   dbrex install-aerospike           add the Aerospike client, needed to read records
   dbrex mcp                          serve MCP over stdio (for AI agents)
+  dbrex health                       say whether the daemon answers
+  dbrex restart                      stop the daemon and start a fresh one
+  dbrex watch [--once] [--interval s]  restart the daemon if it stops answering
   dbrex stop                         stop the daemon
 
   --workspace <dir>   speak for a workspace, so its .dbrex/connections.json applies
@@ -135,6 +139,28 @@ async function run(
     });
     process.stdout.write(describeInstall(report));
     return 0;
+  }
+
+  if (command === 'health') {
+    return health({ socketPath: socket, daemonPath: daemonPath() });
+  }
+
+  if (command === 'restart') {
+    return restart({ socketPath: socket, daemonPath: daemonPath() });
+  }
+
+  if (command === 'watch') {
+    const interval = Number.parseFloat(takeOption(args, '--interval') ?? '30');
+    if (!Number.isFinite(interval) || interval < 1) {
+      process.stderr.write('dbrex: --interval is in seconds and must be at least 1\n');
+      return 2;
+    }
+    return watch({
+      socketPath: socket,
+      daemonPath: daemonPath(),
+      intervalMs: interval * 1000,
+      once: args.includes('--once'),
+    });
   }
 
   if (command === 'stop') {

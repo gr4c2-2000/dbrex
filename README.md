@@ -101,6 +101,9 @@ dbrex set-password <conn>          store a password for a connection
 dbrex results [n]                  recent stored results
 dbrex install-duckdb               add DuckDB, needed to query object stores
 dbrex install-aerospike            add the Aerospike client, needed to read records
+dbrex health                       say whether the daemon answers
+dbrex restart                      stop the daemon and start a fresh one
+dbrex watch                        restart the daemon if it stops answering
 dbrex mcp                          serve MCP over stdio (for AI agents)
 dbrex stop                         stop the daemon
 ```
@@ -222,6 +225,84 @@ c7d0…       cmd           1 row  prod  SELECT version()
 
 The same label appears in the Results view in the editor, with the client's own
 name in the tooltip.
+
+## Keeping the daemon honest
+
+The daemon is not a service in the usual sense. It starts when a client needs
+it and exits once it has been idle, so **not running is its resting state and
+not a fault** — every client starts one on demand.
+
+That makes the usual health check useless. A Unix socket is accepted by the
+kernel into the listen backlog whether or not the process behind it is doing
+anything, so a daemon with a blocked event loop accepts your connection and
+never replies: "the socket connects" means the socket exists, not that the
+daemon works. `dbrex health` does a real round trip with a deadline and
+distinguishes three states.
+
+```
+$ dbrex health
+daemon: running · pid 1033913 · version 0.1.0 · answered in 3 ms
+```
+
+| State | Exit | Means |
+|---|---|---|
+| `running` | 0 | answered the handshake |
+| `wedged` | 1 | the socket took the connection and nothing came back |
+| `absent` | 3 | no daemon — normal, not a failure, hence not exit 1 |
+
+`hello` is the request because it is the cheapest one that proves the event
+loop is turning: it touches no provider, opens no session and reaches no
+database, so a slow answer means the daemon is in trouble rather than that some
+database is.
+
+### Restarting by hand
+
+```
+dbrex restart
+```
+
+It signals the process named in the pid file the daemon writes beside its
+socket, waits for it to let go, starts a fresh one, and then probes it —
+because started is not the same as working, and the difference is invisible
+from outside.
+
+Note where this is **not** reachable from: the protocol. The daemon
+deliberately has no stop request, so that one client cannot end another
+client's session and an agent over MCP can never do this at all. Signalling the
+process is something the owner of the machine does from their own shell.
+
+### Restarting by itself
+
+```
+dbrex watch --interval 30
+```
+
+Checks on a timer and restarts **only a wedged daemon**. It will not start an
+absent one: doing so would defeat the idle exit and hold a session pool open
+against every configured database overnight, with a vault unlocked that nobody
+is using.
+
+`deploy/dbrex-watch.service` runs that under systemd as your own user — never
+system-wide, since the daemon holds one person's credentials. systemd
+supervises the watcher, which is genuinely long-running; the watcher restarts
+the daemon, which is not. Pointing `Restart=always` at `dbrexd` itself would
+resurrect it every time it correctly went to sleep.
+
+```
+install -Dm644 deploy/dbrex-watch.service ~/.config/systemd/user/dbrex-watch.service
+systemctl --user daemon-reload
+systemctl --user enable --now dbrex-watch.service
+journalctl --user -u dbrex-watch -f
+```
+
+### When it dies instead of stopping
+
+A daemon that hits an error nobody expected logs the reason **synchronously**
+and exits, and every client starts a fresh one on its next request. The
+synchronous part is the point: ordinary log lines are queued and flushed on a
+later tick, so a crash handler that logged asynchronously and then exited took
+the reason with it — which is how a log can end up holding eight `listening`
+lines and no explanation at all.
 
 ## Configuration
 

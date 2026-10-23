@@ -60,6 +60,33 @@ export class Logger {
     void this.flush();
   }
 
+  /**
+   * Write one line to disk before returning, losing nothing.
+   *
+   * For the crash path only. Every other write is queued and flushed on a later
+   * tick, which is right until the process is about to stop existing: an
+   * `uncaughtException` handler that logs the reason asynchronously and then
+   * exits takes the reason with it. That is how this daemon died eight times in
+   * one morning leaving nothing but eight "listening" lines behind.
+   */
+  fatalSync(message: string, fields?: Record<string, unknown>): void {
+    let line: string;
+    try {
+      line = JSON.stringify({ ts: new Date().toISOString(), level: 'error', message, ...fields }) + '\n';
+    } catch {
+      line = JSON.stringify({ ts: new Date().toISOString(), level: 'error', message }) + '\n';
+    }
+    // Always to stderr, `echo` or not: under a supervisor this is what reaches
+    // the journal, and the file write is one of the things that might be
+    // failing.
+    process.stderr.write(line);
+    try {
+      fs.appendFileSync(this.file(), line);
+    } catch {
+      /* logging must never take the daemon down — least of all on its way out */
+    }
+  }
+
   /** Wait for queued lines to reach disk. Used on shutdown and by tests. */
   async drain(): Promise<void> {
     while (this.queue.length > 0 || this.flushing) {
@@ -115,6 +142,6 @@ export class Logger {
 }
 
 /** A logger that discards everything. For tests and for code that may run before setup. */
-export const NULL_LOGGER: Pick<Logger, 'debug' | 'info' | 'warn' | 'error'> = {
-  debug: () => {}, info: () => {}, warn: () => {}, error: () => {},
+export const NULL_LOGGER: Pick<Logger, 'debug' | 'info' | 'warn' | 'error' | 'fatalSync'> = {
+  debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, fatalSync: () => {},
 };

@@ -20,6 +20,7 @@ import {
   configDirFor,
   messageOf,
   resolveSocketPath,
+  pidFileFor,
   type SettingsPatch,
   type SocketEnvironment,
 } from '@dbrex/core';
@@ -115,9 +116,39 @@ export interface StartOptions {
   readonly foreground?: boolean;
 }
 
+/**
+ * Record which process bound the socket.
+ *
+ * Written by the daemon and read by a supervisor, which needs to know what to
+ * signal when the socket stops answering. Failing to write it is survivable —
+ * every client still works, only the supervisor is worse off — so it never
+ * takes the daemon down.
+ */
+function writePidFile(socketPath: string): void {
+  try {
+    fs.writeFileSync(pidFileFor(socketPath), `${String(process.pid)}\n`, { mode: 0o600 });
+  } catch {
+    /* a daemon that cannot write this still serves every client */
+  }
+}
+
+/** Remove our own claim, never a newer daemon's. */
+function clearPidFile(socketPath: string): void {
+  try {
+    const file = pidFileFor(socketPath);
+    if (Number.parseInt(fs.readFileSync(file, 'utf8').trim(), 10) === process.pid) {
+      fs.rmSync(file, { force: true });
+    }
+  } catch {
+    /* nothing left to do */
+  }
+}
+
 export interface RunningDaemon {
   readonly server: Server;
   readonly socketPath: string;
+  /** Exposed so the crash handler can write its reason before the process goes. */
+  readonly logger: Logger;
   stop(): Promise<void>;
 }
 
@@ -199,9 +230,14 @@ export async function start(options: StartOptions = {}): Promise<RunningDaemon> 
 
   watcher.add(globalFile(dir));
   await server.listen();
+  // After the bind, so the file never names a process that lost the race for
+  // the socket and is about to exit.
+  writePidFile(socketPath);
+
 
   const stop = async (): Promise<void> => {
     clearTimeout(idleTimer);
+    clearPidFile(socketPath);
     watcher.dispose();
     await server.close();
     await sessions.invalidateAll();
@@ -209,7 +245,7 @@ export async function start(options: StartOptions = {}): Promise<RunningDaemon> 
     await logger.drain();
   };
 
-  return { server, socketPath, stop };
+  return { server, socketPath, stop, logger };
 }
 
 /* c8 ignore start — process wiring, exercised by running the daemon */
@@ -225,6 +261,24 @@ if (require.main === module) {
       };
       process.on('SIGINT', () => shutdown('SIGINT'));
       process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+      // Without these the daemon dies on an uncaught error and the async
+      // logger never flushes the reason, so the log holds a "listening" line
+      // and no explanation. Written synchronously for the same reason.
+      //
+      // It still exits. A daemon that carries on after an error it did not
+      // expect is a daemon holding sessions whose state nobody can vouch for,
+      // and every client starts a fresh one on its next request.
+      const die = (kind: string) => (error: unknown): void => {
+        daemon.logger.fatalSync(`daemon stopping on ${kind}`, {
+          error: messageOf(error),
+          stack: error instanceof Error ? error.stack : undefined,
+        });
+        clearPidFile(daemon.socketPath);
+        process.exit(1);
+      };
+      process.on('uncaughtException', die('an uncaught exception'));
+      process.on('unhandledRejection', die('an unhandled rejection'));
       if (foreground) process.stderr.write(`dbrexd ${VERSION} listening on ${daemon.socketPath}\n`);
     })
     .catch((e: unknown) => {

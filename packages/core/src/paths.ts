@@ -66,6 +66,18 @@ export function resolveSocketPath(env: SocketEnvironment): SocketLocation {
   };
 }
 
+/**
+ * Where the daemon records its process id, beside the socket it bound.
+ *
+ * The two belong to the same daemon and a supervisor needs both: the socket
+ * says whether it answers, the pid says which process to signal when it does
+ * not. Derived here rather than in either of the two packages that use it, so
+ * the daemon writing the file and the client reading it cannot drift apart.
+ */
+export function pidFileFor(socketPath: string): string {
+  return join(dirname(socketPath), 'dbrexd.pid');
+}
+
 function byteLength(text: string): number {
   // Path length is measured in bytes, and a non-ASCII home directory costs more
   // than its character count suggests.

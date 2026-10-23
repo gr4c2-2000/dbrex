@@ -1,0 +1,54 @@
+#
+# Keeps an eye on dbrexd and restarts it when it stops answering.
+#
+# Install for your own user — never system-wide. The daemon holds one person's
+# database credentials and unlocks one person's vault, so a copy running as root
+# or as anyone else would be the wrong person's daemon.
+#
+#   install -Dm644 dbrex-watch.service ~/.config/systemd/user/dbrex-watch.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now dbrex-watch.service
+#
+#   journalctl --user -u dbrex-watch -f        what it has seen
+#   systemctl --user status dbrex-watch        whether it is running
+#
+# To survive logout, and to start at boot rather than at login:
+#
+#   loginctl enable-linger $USER
+#
+# Why a watcher under systemd rather than running dbrexd under systemd: the
+# daemon starts on demand and exits when idle, and a service unit would fight
+# both halves of that. `Restart=always` on dbrexd itself would resurrect it
+# every time it correctly went to sleep, holding a session pool open against
+# every configured database overnight. So systemd supervises the watcher, which
+# is genuinely long-running, and the watcher restarts the daemon only when it is
+# wedged.
+#
+[Unit]
+Description=Watch the dbrex daemon and restart it when it stops answering
+Documentation=https://github.com/gr4c2-2000/dbrex
+
+[Service]
+Type=simple
+# `dbrex` is normally linked into ~/.local/bin, which is not on the PATH of a
+# systemd user unit. The shim under the config directory is the copy that is
+# always there, because the extension and `dbrex install` both write it.
+ExecStart=%h/.dbrex/bin/dbrex watch --interval 30
+
+# The watcher is the thing systemd keeps alive. It should never exit, so any
+# exit is a fault worth restarting — unlike the daemon it watches.
+Restart=always
+RestartSec=10
+
+# Journalled rather than written to a file: the daemon has its own log, and the
+# watcher's business is the handful of lines about what it did to the daemon.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dbrex-watch
+
+# It signals one process and starts another. Nothing else.
+NoNewPrivileges=true
+PrivateTmp=false
+
+[Install]
+WantedBy=default.target
