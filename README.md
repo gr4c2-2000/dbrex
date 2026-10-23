@@ -295,6 +295,24 @@ systemctl --user enable --now dbrex-watch.service
 journalctl --user -u dbrex-watch -f
 ```
 
+### When a connection dies under it
+
+A database client is an event emitter, and a backend that goes away while
+nothing is being asked of it emits an error with no promise to reject. Node
+turns an unhandled `error` event into an uncaught exception — so one idle
+PostgreSQL connection, reaped by a Kubernetes service after two minutes, used
+to take down a daemon that was serving a dozen other connections.
+
+Two things keep that from happening. Every socket-based provider sets TCP
+keepalives, so an idle connection stays visibly alive and is not reaped in the
+first place; and each one listens for the error, reporting it through
+`ProviderIo.sessionLost` rather than letting it escape. The pool then drops
+that session and the next caller opens a fresh one.
+
+`sessionLost` is a required part of the provider contract rather than an
+optional one. All three providers that held a raw socket — PostgreSQL, MySQL,
+SQL Server — had omitted the listener, and each could end the process.
+
 ### When it dies instead of stopping
 
 A daemon that hits an error nobody expected logs the reason **synchronously**

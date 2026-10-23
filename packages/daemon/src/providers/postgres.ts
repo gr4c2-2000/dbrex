@@ -26,6 +26,7 @@ import {
   DbRexError,
   capabilities,
   isAbortError,
+  messageOf,
   Options,
   splitSql,
   type BrowseNode,
@@ -47,6 +48,17 @@ import { armInterrupt, type Interruption } from './interrupt';
 
 /** Rows per chunk, matching the MySQL provider so a reader sees one policy. */
 const CHUNK_ROWS = 500;
+
+/**
+ * Keepalive and connect deadlines.
+ *
+ * Thirty seconds is below every idle timeout that bites in practice: a
+ * Kubernetes service, an AWS NLB and a Linux conntrack table all reap at a
+ * minute or more, and the production RisingWave behind k8s was dropping this
+ * daemon's idle connections after about two.
+ */
+const KEEPALIVE_DELAY_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 15_000;
 
 /** How to treat the connection's transport security. The `libpq` spelling. */
 export const SSL_MODES = ['disable', 'require', 'verify-ca', 'verify-full'] as const;
@@ -551,6 +563,17 @@ export const postgresProvider: Provider = {
       password,
       ...(database === undefined ? {} : { database }),
       ssl,
+      // A session lives in the pool until something invalidates it, which on a
+      // quiet connection means hours. Anything on the path that reaps idle TCP
+      // — a Kubernetes service, a load balancer, a conntrack table — then drops
+      // it silently, and the first the daemon hears of it is an error event
+      // nobody asked for. Keepalives make the connection visibly alive so it is
+      // not reaped at all; this one is the fix, the handler below is the net.
+      keepAlive: true,
+      keepAliveInitialDelayMillis: KEEPALIVE_DELAY_MS,
+      // A connect that hangs would otherwise hang the caller indefinitely,
+      // because nothing else here imposes a deadline on it.
+      connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
       types: {
         getTypeParser: ((oid: number, format?: unknown) => (
           VERBATIM_OIDS.has(oid)
@@ -566,6 +589,14 @@ export const postgresProvider: Provider = {
       await client.end().catch(() => { /* never connected */ });
       throw postgresError(e, spec.name);
     }
+
+    // `pg` reports a backend that went away between queries by emitting on the
+    // client. With no listener Node promotes that to an uncaught exception, so
+    // one idle connection dropped by a proxy killed the whole daemon — every
+    // other connection's session with it.
+    client.on('error', (e: unknown) => {
+      io.sessionLost(`postgres: ${messageOf(e)}`);
+    });
 
     io.log('debug', 'postgres session opened', {
       connection: spec.name, host: endpoint.host, port: endpoint.port, sslmode: options.str('sslmode'),

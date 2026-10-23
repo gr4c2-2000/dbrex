@@ -40,6 +40,12 @@ import { TunnelManager, type OpenTunnel } from './tunnel';
  */
 const MAX_CREDENTIAL_ATTEMPTS = 3;
 
+/** Where a provider's io finds the session it belongs to, once there is one. */
+interface SessionHolder {
+  readonly key: string;
+  session: Session | undefined;
+}
+
 interface Entry {
   readonly session: Session;
   readonly tunnel?: OpenTunnel;
@@ -143,7 +149,7 @@ export class SessionPool {
     }
 
     try {
-      const session = await this.openOnce(provider, spec, endpoint, connection);
+      const session = await this.openOnce(provider, spec, endpoint, connection, key);
       const entry: Entry = { session, provider, ...(tunnel ? { tunnel } : {}) };
       this.open.set(key, entry);
       this.logger.info('session opened', { connection: spec.name, kind: spec.kind, tunnelled: !!tunnel });
@@ -171,6 +177,7 @@ export class SessionPool {
     spec: RegisteredConnection['spec'],
     endpoint: Endpoint,
     connection: RegisteredConnection,
+    key: string,
   ): Promise<Session> {
     const source = spec.secret?.from ?? 'prompt';
     // A connection whose secret comes from a command or the environment has an
@@ -179,8 +186,14 @@ export class SessionPool {
     let reason: string | undefined;
 
     for (let attempt = 1; ; attempt++) {
+      // The io is given a box rather than a session, because the provider needs
+      // somewhere to report a death from *during* open as well as after it, and
+      // the session does not exist until open returns.
+      const holder: SessionHolder = { key, session: undefined };
       try {
-        return await provider.open(spec, endpoint, this.io(connection, reason));
+        const session = await provider.open(spec, endpoint, this.io(connection, holder, reason));
+        holder.session = session;
+        return session;
       } catch (e) {
         const last = attempt >= MAX_CREDENTIAL_ATTEMPTS;
         // `auth_interaction_required` means the human declined or none is
@@ -199,8 +212,28 @@ export class SessionPool {
     }
   }
 
+  /**
+   * Drop a session that reported its own death.
+   *
+   * Guarded on identity, not on the key: by the time a dying client gets round
+   * to saying so, the pool may already hold a replacement opened by somebody
+   * who hit the failure first. Evicting by key alone would throw away the new
+   * session on the strength of the old one's last words.
+   */
+  private lost(holder: SessionHolder, connection: string, reason: string): void {
+    const entry = this.open.get(holder.key);
+    this.logger.warn('session lost its connection', { connection, reason });
+
+    if (holder.session === undefined || entry?.session !== holder.session) return;
+    this.open.delete(holder.key);
+    void Promise.resolve()
+      .then(() => entry.session.close())
+      .catch(() => { /* it is already gone; this is tidying, not recovery */ })
+      .finally(() => entry.tunnel?.close());
+  }
+
   /** The world as a provider sees it: secrets, one human, and a log. */
-  private io(connection: RegisteredConnection, reason?: string): ProviderIo {
+  private io(connection: RegisteredConnection, holder: SessionHolder, reason?: string): ProviderIo {
     return {
       secret: (purpose: SecretPurpose) => this.secrets.require(connection, purpose, reason),
       storedSecret: (purpose: SecretPurpose) => this.secrets.lookup(connection, purpose),
@@ -208,6 +241,7 @@ export class SessionPool {
         this.secrets.remember(connection, purpose, value),
       interactive: request =>
         this.broker.askBrowser(connection.spec.name, request.url, request.reason),
+      sessionLost: why => this.lost(holder, connection.spec.name, why),
       log: (level, message, fields) =>
         this.logger.write(level, message, { connection: connection.spec.name, ...fields }),
     };

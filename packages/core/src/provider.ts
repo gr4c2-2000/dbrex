@@ -114,6 +114,23 @@ export interface ProviderIo {
   rememberSecret(purpose: SecretPurpose, value: string): Promise<void>;
   /** Ask a human to do something out of band, e.g. finish a browser login. */
   interactive(request: InteractionRequest): Promise<void>;
+  /**
+   * Report that this session's connection died on its own, outside any request.
+   *
+   * A database client is an event emitter, and a backend that goes away while
+   * nothing is being asked of it emits an error with no promise to reject. Node
+   * turns an unhandled `error` event into an uncaught exception, so a single
+   * idle connection dropped by a load balancer took down a daemon that was
+   * serving a dozen others — and the session pool, which keeps one session per
+   * connection with no expiry, would otherwise hold the corpse until something
+   * explicitly invalidated it.
+   *
+   * So a provider that can notice this tells the daemon, which drops the
+   * session; the next caller opens a fresh one. Calling it more than once is
+   * harmless, and calling it for a session that has already been replaced does
+   * nothing to the replacement.
+   */
+  sessionLost(reason: string): void;
   log(level: 'debug' | 'info' | 'warn' | 'error', message: string, fields?: Record<string, unknown>): void;
 }
 

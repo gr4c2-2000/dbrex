@@ -17,6 +17,7 @@ import {
   DbRexError,
   capabilities,
   isAbortError,
+  messageOf,
   Options,
   splitSql,
   type BrowseNode,
@@ -42,6 +43,10 @@ import { armInterrupt, type Interruption } from './interrupt';
  * the consumer sees its first row.
  */
 const CHUNK_ROWS = 500;
+
+/** Below every idle timeout that bites in practice — see the note in postgres.ts. */
+const KEEPALIVE_DELAY_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 15_000;
 
 const FIELDS: readonly FieldSpec[] = [
   { name: 'host', type: 'string', description: 'Server hostname or IP address', required: true, prompt: true },
@@ -392,6 +397,19 @@ export const mysqlProvider: Provider = {
       dateStrings: true,
       // One statement per query, so a stray ';' cannot smuggle a second one.
       multipleStatements: false,
+      // A pooled session is idle for hours between queries, and anything on the
+      // path that reaps idle TCP drops it silently. Keepalives stop that
+      // happening; the handler below is what keeps it survivable when it does.
+      enableKeepAlive: true,
+      keepAliveInitialDelay: KEEPALIVE_DELAY_MS,
+      connectTimeout: CONNECT_TIMEOUT_MS,
+    });
+
+    // mysql2 reports a server that went away between queries by emitting on the
+    // connection. With no listener Node promotes that to an uncaught exception
+    // and the daemon dies, taking every other connection's session with it.
+    conn.on('error', (e: unknown) => {
+      io.sessionLost(`mysql: ${messageOf(e)}`);
     });
 
     await new Promise<void>((resolve, reject) => {

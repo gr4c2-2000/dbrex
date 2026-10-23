@@ -32,6 +32,7 @@
 import { Connection, Request, TYPES, type ConnectionConfiguration } from 'tedious';
 import {
   DbRexError,
+  messageOf,
   Options,
   capabilities,
   isAbortError,
@@ -53,6 +54,16 @@ import {
 import { armInterrupt } from './interrupt';
 
 export const AUTH_MODES = ['password', 'token'] as const;
+
+/**
+ * Deadlines.
+ *
+ * `requestTimeout: 0` turns off tedious's own 15-second default on purpose: a
+ * query's deadline belongs to the caller, who passes `timeoutMs`, and a second
+ * timer underneath it would cut off long reports that were asked for.
+ */
+const CONNECT_TIMEOUT_MS = 15_000;
+const CANCEL_TIMEOUT_MS = 5_000;
 
 const FIELDS: readonly FieldSpec[] = [
   { name: 'host', type: 'string', description: 'Server hostname; for Azure SQL the full *.database.windows.net name', required: true, prompt: true },
@@ -542,6 +553,12 @@ export const mssqlProvider: Provider = {
         useColumnNames: false,
         rowCollectionOnRequestCompletion: false,
         rowCollectionOnDone: false,
+        // A pooled session sits idle between queries and anything on the path
+        // that reaps idle TCP drops it silently. `tedious` keeps the socket
+        // warm itself when told how often to.
+        connectTimeout: CONNECT_TIMEOUT_MS,
+        requestTimeout: 0,
+        cancelTimeout: CANCEL_TIMEOUT_MS,
       },
     };
 
@@ -549,6 +566,13 @@ export const mssqlProvider: Provider = {
     await new Promise<void>((resolve, reject) => {
       conn.once('connect', err => (err ? reject(mssqlError(err, spec.name)) : resolve()));
       conn.connect();
+    });
+
+    // `tedious` reports a server that went away between requests by emitting on
+    // the connection. With no listener Node promotes that to an uncaught
+    // exception and the daemon dies, taking every other session with it.
+    conn.on('error', (e: unknown) => {
+      io.sessionLost(`mssql: ${messageOf(e)}`);
     });
 
     io.log('info', 'mssql session opened', { connection: spec.name, auth, database: database ?? '(default)' });

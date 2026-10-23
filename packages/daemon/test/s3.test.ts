@@ -98,6 +98,7 @@ function fakeIo(secret: string, asked: SecretPurpose[] = []): ProviderIo {
     },
     storedSecret: async () => secret,
     rememberSecret: async () => {},
+    sessionLost: () => {},
     interactive: async (_request: InteractionRequest) => {},
     log: () => {},
   };
