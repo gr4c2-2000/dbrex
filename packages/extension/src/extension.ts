@@ -129,7 +129,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
   context.subscriptions.push({ dispose: () => panel.dispose() });
 
-  context.subscriptions.push(registerFind(schema, insertIntoEditor));
+  context.subscriptions.push(registerFind(connect, () => session.activeName, insertIntoEditor));
 
   const runner = new Runner(connect, session, panel, output);
 

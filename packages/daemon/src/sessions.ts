@@ -80,6 +80,18 @@ export class SessionPool {
     return { session: entry.session, provider: entry.provider };
   }
 
+  /**
+   * Whether this connection already has a live session.
+   *
+   * Search asks, so that a search across every connection never opens one.
+   * Opening a session can prompt for a password or launch a browser login, and
+   * a search box that does that to fifteen connections because someone typed a
+   * letter is not a search box.
+   */
+  isOpen(connection: RegisteredConnection): boolean {
+    return this.open.has(this.key(connection));
+  }
+
   /** Look up a provider without opening anything. For capability reporting. */
   providerFor(connection: RegisteredConnection): Provider {
     return this.providers.require(connection.spec.kind);

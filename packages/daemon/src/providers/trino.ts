@@ -36,10 +36,34 @@ import type {
   ProviderIo,
   QueryOptions,
   QueryStats,
+  SearchMatch,
+  SearchQuery,
+  SearchResult,
   SecretPurpose,
   Session,
 } from '@dbrex/core';
-import { DbRexError, Options, capabilities, isAbortError } from '@dbrex/core';
+import {
+  DbRexError,
+  Options,
+  capabilities,
+  compileMatcher,
+  isAbortError,
+  likeFor,
+  rank,
+  scoreObject,
+} from '@dbrex/core';
+
+/**
+ * Metadata rows pulled per catalog before anything is scored here.
+ *
+ * A fuzzy pattern becomes a `LIKE` the coordinator applies itself, so this cap
+ * is only ever reached by a regex, which cannot be pushed down and so arrives
+ * as "send me the names and I will filter them". Ten thousand qualified names
+ * is a few megabytes and still finds anything a person is looking for; the
+ * alternative is `information_schema` streaming a whole warehouse through the
+ * daemon because someone typed a dot.
+ */
+const CANDIDATE_LIMIT = 10_000;
 
 /** One page of the Trino REST protocol response. */
 export interface TrinoPage {
@@ -159,6 +183,57 @@ export function quoteIdent(name: string): string {
 
 export function quoteString(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * The tree node for one relation.
+ *
+ * Shared by `browse` and `searchNodes` because a table found by searching and
+ * the same table found by expanding must insert the same text and run the same
+ * query; two copies of this would be two answers to that.
+ */
+export function relationNode(
+  catalog: string,
+  schema: string,
+  name: string,
+  tableType: string,
+): BrowseNode {
+  const qualified = `${quoteIdent(catalog)}.${quoteIdent(schema)}.${quoteIdent(name)}`;
+  return {
+    kind: tableType.toUpperCase().includes('VIEW') ? 'view' : 'table',
+    name,
+    hasChildren: true,
+    insert: qualified,
+    query: `SELECT *\nFROM ${qualified}\nLIMIT 100`,
+  };
+}
+
+/** The relations query a search issues against one catalog. */
+export function relationSearchSql(catalog: string, like: string | undefined): string {
+  const qualified = `concat(${quoteString(catalog)}, '.', table_schema, '.', table_name)`;
+  return 'SELECT table_schema, table_name, table_type FROM' +
+    ` ${quoteIdent(catalog)}.information_schema.tables` +
+    `${likeFilter(qualified, like)} LIMIT ${CANDIDATE_LIMIT}`;
+}
+
+/** The columns query a search issues against one catalog. */
+export function columnSearchSql(catalog: string, like: string | undefined): string {
+  const qualified =
+    `concat(${quoteString(catalog)}, '.', table_schema, '.', table_name, '.', column_name)`;
+  return 'SELECT table_schema, table_name, column_name, data_type FROM' +
+    ` ${quoteIdent(catalog)}.information_schema.columns` +
+    `${likeFilter(qualified, like)} LIMIT ${CANDIDATE_LIMIT}`;
+}
+
+/**
+ * A `WHERE` that pushes a fuzzy pattern into the coordinator, or nothing.
+ *
+ * `ESCAPE '\\'` because `likeFor` escapes the pattern's own `%` and `_` with a
+ * backslash, and without the clause Trino reads the backslash as a literal
+ * character to match.
+ */
+export function likeFilter(expression: string, like: string | undefined): string {
+  return like === undefined ? '' : ` WHERE ${expression} LIKE ${quoteString(like)} ESCAPE '\\'`;
 }
 
 /** A query the engine understood and rejected. The Trino error name is what the user will search for. */
@@ -538,17 +613,7 @@ class TrinoSession implements Session {
         `SELECT table_name, table_type FROM ${quoteIdent(catalog)}.information_schema.tables` +
         ` WHERE table_schema = ${quoteString(schema)} ORDER BY 1`,
       );
-      return rows.map(r => {
-        const qualified =
-          `${quoteIdent(catalog)}.${quoteIdent(schema)}.${quoteIdent(String(r[0]))}`;
-        return {
-          kind: String(r[1]).toUpperCase().includes('VIEW') ? ('view' as const) : ('table' as const),
-          name: String(r[0]),
-          hasChildren: true,
-          insert: qualified,
-          query: `SELECT *\nFROM ${qualified}\nLIMIT 100`,
-        };
-      });
+      return rows.map(r => relationNode(catalog, schema, String(r[0]), String(r[1])));
     }
 
     if (path.length > 3) return [];
@@ -564,6 +629,76 @@ class TrinoSession implements Session {
       detail: String(r[1]),
       hasChildren: false,
     }));
+  }
+
+  /**
+   * Find tables, views and columns by name without walking the tree.
+   *
+   * `information_schema` is per catalog, so the unit of work is a catalog: one
+   * query for relations and, only when a column could be the answer, one for
+   * columns. A connection that names a default catalog is searched within it
+   * alone — that catalog is the working scope the connection was defined for,
+   * and it keeps the common case at one round trip. A connection without one
+   * fans out over `SHOW CATALOGS`.
+   *
+   * That distinction is not cosmetic. A query per catalog is a query that
+   * queues, and on a busy coordinator a search box that issues twenty of them
+   * is a search box that hangs for as long as the resource group is saturated.
+   *
+   * The `LIKE` is built from the *qualified* name rather than the bare one.
+   * Fuzzy matching accepts a pattern that spans the schema and the table —
+   * `loghostpreb` reaching `loghost.prebidsold` — and a prefilter on
+   * `table_name` alone would silently drop exactly those hits. Matching the
+   * concatenation admits a superset of what `scoreObject` accepts, which is
+   * the only safe direction for a prefilter to err in.
+   */
+  async searchNodes(query: SearchQuery): Promise<SearchResult> {
+    const matcher = compileMatcher(query.pattern, query.mode);
+    const like = likeFor(query.pattern, query.mode);
+    const catalogs = this.config.catalog !== undefined
+      ? [this.config.catalog]
+      : (await this.rows('SHOW CATALOGS')).map(r => String(r[0]));
+
+    const wantsRelations = query.kinds.includes('table') || query.kinds.includes('view');
+    const matches: SearchMatch[] = [];
+    // A metadata query that came back exactly full is a query that was cut
+    // off, and the caller has to be told rather than shown a short answer as
+    // if it were the whole one.
+    let incomplete = false;
+
+    for (const catalog of catalogs) {
+      if (wantsRelations) {
+        const rows = await this.rows(relationSearchSql(catalog, like));
+        if (rows.length >= CANDIDATE_LIMIT) incomplete = true;
+        for (const row of rows) {
+          const schema = String(row[0]);
+          const node = relationNode(catalog, schema, String(row[1]), String(row[2]));
+          if (!query.kinds.includes(node.kind)) continue;
+          matches.push({ path: [catalog, schema], node });
+        }
+      }
+
+      if (query.kinds.includes('column')) {
+        const rows = await this.rows(columnSearchSql(catalog, like));
+        if (rows.length >= CANDIDATE_LIMIT) incomplete = true;
+        for (const row of rows) {
+          matches.push({
+            path: [catalog, String(row[0]), String(row[1])],
+            node: {
+              kind: 'column',
+              name: String(row[2]),
+              detail: String(row[3]),
+              hasChildren: false,
+            },
+          });
+        }
+      }
+    }
+
+    return {
+      matches: rank(matches, match => scoreObject(matcher, match.path, match.node.name), query.limit),
+      incomplete,
+    };
   }
 
   /**
@@ -599,7 +734,7 @@ class TrinoSession implements Session {
     this.agent?.destroy();
   }
 
-  /** Drain a small internal query. Only for browse and validate, never for user SQL. */
+  /** Drain a small internal query. Only for browse, search and validate, never for user SQL. */
   private async rows(sql: string): Promise<readonly (readonly unknown[])[]> {
     const out: (readonly unknown[])[] = [];
     for await (const chunk of this.query(sql)) out.push(...chunk.rows);

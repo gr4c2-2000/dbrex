@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { DbRexError } from '@dbrex/core';
+import { DbRexError, compileMatcher, likeFor, scoreObject } from '@dbrex/core';
 import type { Chunk } from '@dbrex/core';
 import {
+  columnSearchSql,
+  likeFilter,
+  relationNode,
+  relationSearchSql,
   diagnosticFrom,
   encodeSessionHeader,
   httpFailure,
@@ -404,5 +408,88 @@ describe('icebergScanHint', () => {
   it('stays quiet for other catalogs and other aggregates', () => {
     expect(icebergScanHint('SELECT max(ts) FROM hive.loghost.events')).toBeNull();
     expect(icebergScanHint('SELECT count(*) FROM iceberg.loghost.events')).toBeNull();
+  });
+});
+
+describe('the search a catalog answers itself', () => {
+  it('pushes a fuzzy pattern down as a LIKE over the qualified name', () => {
+    const sql = relationSearchSql('lakekeeper', likeFor('preb', 'fuzzy'));
+    expect(sql).toContain("concat('lakekeeper', '.', table_schema, '.', table_name)");
+    expect(sql).toContain("LIKE '%p%r%e%b%' ESCAPE '\\'");
+    expect(sql).toContain('"lakekeeper".information_schema.tables');
+  });
+
+  it('bounds every search, pushed down or not', () => {
+    expect(relationSearchSql('c', likeFor('x', 'fuzzy'))).toMatch(/LIMIT \d+$/);
+    expect(relationSearchSql('c', undefined)).toMatch(/LIMIT \d+$/);
+  });
+
+  it('issues no predicate for a regex, which cannot be pushed down', () => {
+    const sql = relationSearchSql('lakekeeper', likeFor('^fact_', 'regex'));
+    expect(sql).not.toContain('WHERE');
+    expect(sql).not.toContain('LIKE');
+  });
+
+  it('matches a column against its table and schema too', () => {
+    const sql = columnSearchSql('lakekeeper', likeFor('eventid', 'fuzzy'));
+    expect(sql).toContain("'.', table_name, '.', column_name)");
+    expect(sql).toContain('"lakekeeper".information_schema.columns');
+  });
+
+  it('quotes a catalog whose name contains a quote', () => {
+    expect(relationSearchSql('odd"name', undefined)).toContain('"odd""name".information_schema');
+  });
+
+  it('escapes a pattern that carries a quote of its own', () => {
+    expect(likeFilter('x', likeFor("o'brien", 'fuzzy'))).toContain("''");
+  });
+
+  /**
+   * The invariant the prefilter rests on: `LIKE` may admit more than the
+   * matcher does, never less. A prefilter that is merely close would drop hits
+   * on some providers and not others, which is a search that means a different
+   * thing depending on which engine answered.
+   */
+  it('never rejects a name the matcher would have accepted', () => {
+    const relations: readonly [string, string][] = [
+      ['loghost', 'prebidsold_ab_deep'],
+      ['loghost', 'impressions'],
+      ['iceberg', 'prebid_sold'],
+      ['staging', 'events_tmp'],
+      ['public', 'users'],
+    ];
+    const patterns = ['preb', 'loghostpreb', 'sold', 'events', 'zzz', 'ab_deep', 'i'];
+
+    for (const pattern of patterns) {
+      const like = likeFor(pattern, 'fuzzy')!;
+      const asRegex = new RegExp(`^${like.replace(/%/g, '.*').replace(/\\(.)/g, '$1')}$`, 'is');
+      const matcher = compileMatcher(pattern, 'fuzzy');
+
+      for (const [schema, table] of relations) {
+        const accepted = scoreObject(matcher, ['cat', schema], table) !== undefined;
+        if (accepted) {
+          expect(asRegex.test(`cat.${schema}.${table}`)).toBe(true);
+        }
+      }
+    }
+  });
+});
+
+describe('one node shape for browsing and for searching', () => {
+  it('builds the same insert text and query either way', () => {
+    const node = relationNode('lakekeeper', 'loghost', 'prebidsold_ab_deep', 'BASE TABLE');
+    expect(node).toEqual({
+      kind: 'table',
+      name: 'prebidsold_ab_deep',
+      hasChildren: true,
+      insert: '"lakekeeper"."loghost"."prebidsold_ab_deep"',
+      query: 'SELECT *\nFROM "lakekeeper"."loghost"."prebidsold_ab_deep"\nLIMIT 100',
+    });
+  });
+
+  it('calls a view a view', () => {
+    expect(relationNode('c', 's', 'v', 'VIEW').kind).toBe('view');
+    expect(relationNode('c', 's', 'v', 'MATERIALIZED VIEW').kind).toBe('view');
+    expect(relationNode('c', 's', 't', 'BASE TABLE').kind).toBe('table');
   });
 });

@@ -6,6 +6,7 @@ export * from './vars';
 export * from './paths';
 export * from './shim';
 export * from './protocol';
+export * from './search';
 export * from './sql/split';
 export * from './sql/limit';
 export * from './sql/directives';

@@ -6,6 +6,7 @@ import {
   type FieldSpec,
   type InteractionRequest,
   type ProviderIo,
+  type SearchQuery,
   type SecretPurpose,
 } from '@dbrex/core';
 import {
@@ -28,6 +29,9 @@ import {
   s3Provider,
   s3ReadTemplate,
   s3SetupSql,
+  searchObjects,
+  SEARCH_MAX_KEYS,
+  SEARCH_MAX_PAGES,
   type ObjectLister,
   type ObjectPage,
   type S3Settings,
@@ -677,5 +681,218 @@ describe('engine errors that describe the symptom and not the cause', () => {
     );
     expect(error.message).toContain('Cannot allocate memory for snappy');
     expect(error.details.hint).toMatch(/no records/);
+  });
+});
+
+/**
+ * A bucket's whole keyspace, served the way a recursive `ListObjectsV2` serves
+ * it: `pageSize` keys at a time, no `CommonPrefixes`, and a continuation token
+ * that is the offset into what is left.
+ */
+class DeepLister implements ObjectLister {
+  readonly calls: { bucket: string; prefix: string; token: string | undefined; deep: boolean }[] = [];
+
+  constructor(
+    private readonly keys: Readonly<Record<string, readonly string[]>>,
+    private readonly pageSize = 1000,
+  ) {}
+
+  async buckets(): Promise<readonly string[]> {
+    return Object.keys(this.keys);
+  }
+
+  async objects(bucket: string, prefix: string, token: string | undefined, deep = false): Promise<ObjectPage> {
+    this.calls.push({ bucket, prefix, token, deep });
+    const all = this.keys[bucket] ?? [];
+    const from = token === undefined ? 0 : Number(token);
+    const next = from + this.pageSize;
+    return {
+      prefixes: [],
+      objects: all.slice(from, next).map(key => ({ key, size: 10 })),
+      nextToken: next < all.length ? String(next) : undefined,
+    };
+  }
+}
+
+describe('searching for keys', () => {
+  const ask = (over: Partial<SearchQuery> = {}): SearchQuery => ({
+    pattern: 'part0',
+    mode: 'fuzzy',
+    kinds: ['table', 'view', 'column', 'object'],
+    limit: 100,
+    ...over,
+  });
+
+  it('finds a key several levels down, under the prefix browse would list', async () => {
+    const lister = new DeepLister({
+      analytics: ['manifest.json', 'events/day=1/part-0.parquet'],
+    });
+
+    const { matches: found } = await searchObjects(lister, ask(), { bucket: 'analytics' });
+
+    expect(found).toHaveLength(1);
+    expect(found[0]?.path).toEqual(['events', 'day=1']);
+    // `browse` takes that path back through `joinPrefix`, and the node is the
+    // one the tree shows for that key rather than a lookalike.
+    expect(joinPrefix(found[0]!.path)).toBe('events/day=1/');
+    const [sameNode] = await listLevel(
+      new FakeLister([page({ objects: [{ key: 'events/day=1/part-0.parquet', size: 10 }] })]),
+      'analytics',
+      'events/day=1/',
+    );
+    expect(found[0]?.node).toEqual(sameNode);
+  });
+
+  it('puts the bucket at the head of the path when no bucket roots the connection', async () => {
+    const lister = new DeepLister({ analytics: ['events/day=1/part-0.parquet'] });
+
+    const { matches: found } = await searchObjects(lister, ask(), undefined);
+
+    expect(found[0]?.path).toEqual(['analytics', 'events', 'day=1']);
+    // Which is how `browse` addresses it: the bucket, then the prefix.
+    const [bucket, ...rest] = found[0]!.path;
+    expect([bucket, joinPrefix(rest)]).toEqual(['analytics', 'events/day=1/']);
+  });
+
+  it('reads each bucket in one recursive listing from the top', async () => {
+    const lister = new DeepLister({ analytics: ['a.csv'], backups: ['b.csv'] });
+
+    await searchObjects(lister, ask({ pattern: 'csv' }), undefined);
+
+    // No delimiter and no per-folder call: one paginated listing per bucket.
+    expect(lister.calls).toEqual([
+      { bucket: 'analytics', prefix: '', token: undefined, deep: true },
+      { bucket: 'backups', prefix: '', token: undefined, deep: true },
+    ]);
+  });
+
+  it('follows the continuation token to the end of a bucket', async () => {
+    const lister = new DeepLister({ analytics: ['a.csv', 'b.csv', 'needle.csv'] }, 2);
+
+    const { matches: found } = await searchObjects(lister, ask({ pattern: 'needle' }), { bucket: 'analytics' });
+
+    expect(lister.calls.map(c => c.token)).toEqual([undefined, '2']);
+    expect(found.map(m => m.node.name)).toEqual(['needle.csv']);
+  });
+
+  it('keeps a console-made folder marker out of the results', async () => {
+    const lister = new DeepLister({ analytics: ['events/', 'events/a.csv'] });
+
+    const { matches: found } = await searchObjects(lister, ask({ pattern: 'events', kinds: ['object'] }), { bucket: 'analytics' });
+
+    expect(found).toEqual([]);
+  });
+
+  it('returns a prefix as a container, and only when containers were asked for', async () => {
+    const lister = new DeepLister({ analytics: ['events/day=1/part-0.parquet'] });
+
+    const { matches: both } = await searchObjects(
+      lister,
+      ask({ pattern: 'day', kinds: ['object', 'container'] }),
+      { bucket: 'analytics' },
+    );
+    expect(both).toEqual([
+      { path: ['events'], node: { kind: 'container', name: 'day=1', hasChildren: true } },
+    ]);
+
+    const { matches: objectsOnly } = await searchObjects(
+      lister,
+      ask({ pattern: 'day', kinds: ['object'] }),
+      { bucket: 'analytics' },
+    );
+    expect(objectsOnly).toEqual([]);
+  });
+
+  it('lists nothing at all when no kind under a bucket was asked for', async () => {
+    const lister = new DeepLister({ analytics: ['events/part-0.parquet'] });
+
+    expect(await searchObjects(lister, ask({ kinds: ['table', 'column'] }), { bucket: 'analytics' }))
+      .toEqual({ matches: [], incomplete: false });
+    expect(lister.calls).toEqual([]);
+  });
+
+  it('cuts at the limit, best match first', async () => {
+    const lister = new DeepLister({
+      analytics: ['events_staging_backup_2019.csv', 'events.csv', 'events_v2.csv'],
+    });
+
+    const { matches: found } = await searchObjects(
+      lister,
+      ask({ pattern: 'events', kinds: ['object'], limit: 2 }),
+      { bucket: 'analytics' },
+    );
+
+    expect(found.map(m => m.node.name)).toEqual(['events.csv', 'events_v2.csv']);
+  });
+
+  it('stops at the page cap against an endpoint that answers in small pages', async () => {
+    // Ten keys a page is a gateway, not S3 proper: draining this bucket would
+    // be sixty requests behind one keystroke.
+    const keys = Array.from({ length: 600 }, (_, i) => `bulk/${String(i)}.bin`);
+    keys[5] = 'reach/needle-early.parquet';
+    keys[550] = 'beyond/needle-late.parquet';
+    const lister = new DeepLister({ analytics: keys }, 10);
+
+    const { matches: found } = await searchObjects(
+      lister,
+      ask({ pattern: 'needle', kinds: ['object'] }),
+      { bucket: 'analytics' },
+    );
+
+    expect(lister.calls).toHaveLength(SEARCH_MAX_PAGES);
+    expect(found.map(m => m.node.name)).toEqual(['needle-early.parquet']);
+  });
+
+  it('says a search that ran out of budget was incomplete', async () => {
+    const keys = Array.from({ length: 600 }, (_, i) => `bulk/${String(i)}.bin`);
+    const lister = new DeepLister({ analytics: keys }, 10);
+
+    const { incomplete } = await searchObjects(
+      lister,
+      ask({ pattern: 'needle', kinds: ['object'] }),
+      { bucket: 'analytics' },
+    );
+
+    // `needle-late` may well be in this bucket; the search never got there.
+    expect(incomplete).toBe(true);
+  });
+
+  it('says a search that read every key to the end was complete', async () => {
+    const lister = new DeepLister({ analytics: ['events/a.csv', 'events/needle.csv'] });
+
+    const { incomplete } = await searchObjects(
+      lister,
+      ask({ pattern: 'needle', kinds: ['object'] }),
+      { bucket: 'analytics' },
+    );
+
+    expect(incomplete).toBe(false);
+  });
+
+  it('stops at the key cap against a bucket with more keys than it will read', async () => {
+    const keys = Array.from({ length: SEARCH_MAX_KEYS * 2 }, (_, i) => `bulk/${String(i)}.bin`);
+    keys[5] = 'reach/needle-early.parquet';
+    keys[SEARCH_MAX_KEYS + 1_000] = 'beyond/needle-late.parquet';
+    const pageSize = 5_000;
+    const lister = new DeepLister({ analytics: keys }, pageSize);
+
+    const { matches: found } = await searchObjects(
+      lister,
+      ask({ pattern: 'needle', kinds: ['object'] }),
+      { bucket: 'analytics' },
+    );
+
+    expect(lister.calls).toHaveLength(SEARCH_MAX_KEYS / pageSize);
+    expect(found.map(m => m.node.name)).toEqual(['needle-early.parquet']);
+  });
+
+  it('spends one budget across every bucket rather than one each', async () => {
+    const keys = Array.from({ length: 600 }, (_, i) => `bulk/${String(i)}.bin`);
+    const lister = new DeepLister({ a: keys, b: keys, c: keys }, 10);
+
+    await searchObjects(lister, ask({ pattern: 'needle', kinds: ['object'] }), undefined);
+
+    expect(lister.calls).toHaveLength(SEARCH_MAX_PAGES);
+    expect(new Set(lister.calls.map(c => c.bucket))).toEqual(new Set(['a']));
   });
 });

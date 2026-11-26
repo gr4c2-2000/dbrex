@@ -166,6 +166,32 @@ A connection declared inside a `.sql` file by its own `-- @kind` directives has
 no entry to edit or delete; the statement that defines it is the place to change
 it, and the view says so rather than failing.
 
+### Finding something by name
+
+The magnifier in the title bar, or `ctrl+alt+f` in a `.sql` file, searches by
+name as you type: tables, views and the files in an object store, with columns
+one toggle away. Two more toggles switch fuzzy matching for a regular
+expression, and the active connection for every connection that is open.
+
+The search runs in the daemon, not in the extension, which is what lets it
+answer about objects nobody has expanded in the tree. An engine with an
+`information_schema` answers from it in a query or two — for Trino that is one
+query against the catalog the connection names, because a query per catalog is
+a query that queues. An engine without one gets a breadth-first crawl over the
+same `browse` the tree uses, bounded by calls, concurrency and wall clock, and
+says so when the budget ran out before the tree did.
+
+Fuzzy matching is subsequence matching, so `prebsold` reaches
+`prebidsold_ab_deep`, and a pattern may span the path: `loghostpreb` reaches
+`loghost.prebidsold_ab_deep`. It has to reach the object's own name, though —
+searching for `events` returns the table called `events` and not all forty of
+its columns.
+
+An earlier version of this searched a cache inside the extension and told you
+to expand a connection first. That advice could not work: the tree called the
+daemon directly and never wrote to the cache the search read, so the only thing
+that ever filled it was typing SQL and waiting for completion to catch up.
+
 **Add Connection** opens a form in its own editor tab. Everything is on screen
 at once: the kinds the daemon supports, that engine's own fields, where the file
 goes, and a password box for engines that take one. Nothing is committed until

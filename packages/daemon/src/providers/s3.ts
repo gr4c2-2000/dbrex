@@ -26,9 +26,12 @@ import {
   DbRexError,
   Options,
   capabilities,
+  compileMatcher,
   configDirFor,
   isAbortError,
   messageOf,
+  rank,
+  scoreObject,
   type BrowseNode,
   type Capabilities,
   type Chunk,
@@ -42,6 +45,9 @@ import {
   type ProviderIo,
   type QueryOptions,
   type QueryStats,
+  type SearchMatch,
+  type SearchQuery,
+  type SearchResult,
   type Session,
 } from '@dbrex/core';
 import { loadDuckDB, type DuckDBConnectionLike } from './duckdb';
@@ -194,7 +200,15 @@ export interface ObjectPage {
 
 export interface ObjectLister {
   buckets(): Promise<readonly string[]>;
-  objects(bucket: string, prefix: string, token: string | undefined): Promise<ObjectPage>;
+  /**
+   * One page of a listing under `prefix`.
+   *
+   * `deep` drops the `/` delimiter, so the page carries every key below the
+   * prefix instead of one level of it and `prefixes` comes back empty. That is
+   * what lets a search read a bucket in one paginated listing rather than one
+   * call per folder.
+   */
+  objects(bucket: string, prefix: string, token: string | undefined, deep?: boolean): Promise<ObjectPage>;
 }
 
 /** The fields of a `ListObjectsV2` response this provider reads. */
@@ -222,6 +236,25 @@ export function objectPageOf(response: ListObjectsV2Like): ObjectPage {
   };
 }
 
+// One builder per kind, so `browse` and `searchNodes` cannot drift: a hit has
+// to carry the same `insert` and `query` as the node the tree would have shown
+// for the same key, or clicking the two does different things.
+
+function containerNode(prefix: string): BrowseNode {
+  return { kind: 'container', name: baseName(prefix), hasChildren: true };
+}
+
+function objectNode(bucket: string, key: string, size: number | undefined): BrowseNode {
+  return {
+    kind: 'object',
+    name: baseName(key),
+    ...(size === undefined ? {} : { detail: humanSize(size) }),
+    hasChildren: false,
+    insert: `s3://${bucket}/${key}`,
+    query: s3ReadTemplate(bucket, key),
+  };
+}
+
 /**
  * One level of a bucket: sub-prefixes as folders, then objects as files.
  *
@@ -237,25 +270,124 @@ export async function listLevel(
   let token: string | undefined;
   do {
     const page = await lister.objects(bucket, prefix, token);
-    for (const child of page.prefixes) {
-      nodes.push({ kind: 'container', name: baseName(child), hasChildren: true });
-    }
+    for (const child of page.prefixes) nodes.push(containerNode(child));
     for (const object of page.objects) {
       // A folder created through a console is a zero-length key equal to the
       // prefix itself. It is the level we are listing, not a file in it.
       if (object.key === prefix) continue;
-      nodes.push({
-        kind: 'object',
-        name: baseName(object.key),
-        ...(object.size === undefined ? {} : { detail: humanSize(object.size) }),
-        hasChildren: false,
-        insert: `s3://${bucket}/${object.key}`,
-        query: s3ReadTemplate(bucket, object.key),
-      });
+      nodes.push(objectNode(bucket, object.key, object.size));
     }
     token = page.nextToken;
   } while (token !== undefined);
   return nodes;
+}
+
+/**
+ * Listings one search may make, across every bucket it looks at.
+ *
+ * `ListObjectsV2` answers with at most 1000 keys per call, so these two bounds
+ * meet at the same place for a well-behaved endpoint: 50 round trips of 1000
+ * keys. The page cap is the one that matters against a gateway that answers
+ * with a handful of keys per page, where draining a bucket would otherwise be
+ * hundreds of requests behind a search box; the key cap is the one that matters
+ * against a data lake, where the listing is fast and the scoring is not. Both
+ * are spent across the whole search rather than per bucket, so a connection
+ * with forty buckets costs the same as one with one. The price of that is
+ * order: a first bucket big enough to spend the whole budget hides the ones
+ * after it, which is why a connection worth searching usually names its
+ * `bucket` and roots the tree inside it.
+ *
+ * A bucket can hold millions of keys. Neither number is an attempt to read them
+ * all: a name search answers from the first pages or the pattern is wrong.
+ */
+export const SEARCH_MAX_PAGES = 50;
+export const SEARCH_MAX_KEYS = 50_000;
+
+/**
+ * Find keys by name, listing each bucket recursively.
+ *
+ * `root` is the connection's configured bucket, which roots the tree inside it:
+ * with one, a path is the key's prefix components, and without one it is the
+ * bucket followed by them — exactly what `browse` takes back.
+ *
+ * Buckets themselves are not searched for: `browse` shows them as `database`
+ * nodes and finding one by name is a question the tree already answers at its
+ * root.
+ */
+export async function searchObjects(
+  lister: ObjectLister,
+  query: SearchQuery,
+  root: { readonly bucket: string } | undefined,
+): Promise<SearchResult> {
+  const wantsObjects = query.kinds.includes('object');
+  const wantsContainers = query.kinds.includes('container');
+  // Nothing under a bucket is of a kind that was asked for, so there is nothing
+  // to list and no request to make. Nothing was skipped either: the answer to
+  // what was asked is complete and empty.
+  if (!wantsObjects && !wantsContainers) return { matches: [], incomplete: false };
+
+  const matcher = compileMatcher(query.pattern, query.mode);
+  const found: SearchMatch[] = [];
+  // Prefixes are synthesised from the keys already fetched — a recursive
+  // listing returns no `CommonPrefixes` — so each one is only considered once.
+  const seenPrefixes = new Set<string>();
+  let pages = 0;
+  let keys = 0;
+  let incomplete = false;
+
+  const buckets = root === undefined ? await lister.buckets() : [root.bucket];
+
+  for (const bucket of buckets) {
+    const base = root === undefined ? [bucket] : [];
+    let token: string | undefined;
+    do {
+      // Out of budget with a bucket still unread: whatever is below here was
+      // never looked at, and the caller is told so.
+      if (pages >= SEARCH_MAX_PAGES || keys >= SEARCH_MAX_KEYS) {
+        return { matches: rankMatches(found, matcher, query.limit), incomplete: true };
+      }
+      const page = await lister.objects(bucket, '', token, true);
+      pages++;
+      for (const object of page.objects) {
+        if (keys >= SEARCH_MAX_KEYS) {
+          incomplete = true;
+          break;
+        }
+        keys++;
+        // A folder made through a console is a zero-length key ending in `/`.
+        // It is a prefix, and the prefixes are derived below.
+        if (object.key.endsWith('/')) continue;
+        const segments = object.key.split('/');
+        segments.pop(); // the key's own name; what is left is its parent prefix
+        const parent = [...base, ...segments];
+        if (wantsObjects) {
+          found.push({ path: parent, node: objectNode(bucket, object.key, object.size) });
+        }
+        if (!wantsContainers) continue;
+        for (let depth = 1; depth <= segments.length; depth++) {
+          const prefix = `${bucket}/${segments.slice(0, depth).join('/')}/`;
+          if (seenPrefixes.has(prefix)) continue;
+          seenPrefixes.add(prefix);
+          found.push({
+            path: [...base, ...segments.slice(0, depth - 1)],
+            node: containerNode(prefix),
+          });
+        }
+      }
+      token = page.nextToken;
+    } while (token !== undefined);
+  }
+
+  return { matches: rankMatches(found, matcher, query.limit), incomplete };
+}
+
+/** `scoreObject` decides what counts as a hit; nothing here hand-rolls that rule. */
+function rankMatches(
+  found: readonly SearchMatch[],
+  matcher: ReturnType<typeof compileMatcher>,
+  limit: number,
+): SearchMatch[] {
+  return rank(found, match => scoreObject(matcher, match.path, match.node.name), limit);
 }
 
 /** Buckets carry the database icon, which is what tells them apart from a folder. */
@@ -617,11 +749,11 @@ class SdkLister implements ObjectLister {
     return names;
   }
 
-  async objects(bucket: string, prefix: string, token: string | undefined): Promise<ObjectPage> {
+  async objects(bucket: string, prefix: string, token: string | undefined, deep = false): Promise<ObjectPage> {
     const response = await this.client.send(new ListObjectsV2Command({
       Bucket: bucket,
       Prefix: prefix,
-      Delimiter: '/',
+      ...(deep ? {} : { Delimiter: '/' }),
       ...(token === undefined ? {} : { ContinuationToken: token }),
     }));
     return objectPageOf(response);
@@ -741,13 +873,35 @@ class S3Session implements Session {
       if (bucket === undefined) return bucketNodes(await lister.buckets());
       return await listLevel(lister, bucket, joinPrefix(rest));
     } catch (e) {
-      // Drop the client so the next expand builds a fresh one rather than
-      // reusing one whose credentials the endpoint just rejected.
-      this.client?.destroy();
-      this.client = undefined;
-      this.lister = undefined;
-      throw s3Error(e, this.config.connection);
+      throw this.listingFailed(e);
     }
+  }
+
+  /**
+   * One recursive listing per bucket, bounded, instead of the daemon's crawl.
+   *
+   * The crawl is one `browse` per prefix, and a partitioned bucket is thousands
+   * of prefixes: the same keys, two orders of magnitude more round trips.
+   */
+  async searchNodes(query: SearchQuery): Promise<SearchResult> {
+    const lister = this.objects();
+    try {
+      const rooted = this.config.bucket;
+      return await searchObjects(lister, query, rooted === undefined ? undefined : { bucket: rooted });
+    } catch (e) {
+      throw this.listingFailed(e);
+    }
+  }
+
+  /**
+   * Drop the client so the next listing builds a fresh one rather than reusing
+   * one whose credentials the endpoint just rejected.
+   */
+  private listingFailed(e: unknown): DbRexError {
+    this.client?.destroy();
+    this.client = undefined;
+    this.lister = undefined;
+    return s3Error(e, this.config.connection);
   }
 
   /** DuckDB parses on execution; there is no plan-only check to offer an editor. */

@@ -15,6 +15,7 @@
  */
 
 import type { BrowseNode, Column, Diagnostic, QueryStats } from './provider';
+import type { SearchMode } from './search';
 import type { ConnectionSpec, FieldSpec, SecretSource } from './spec';
 import type { Capabilities } from './capabilities';
 import type { WireError } from './errors';
@@ -188,6 +189,27 @@ export interface Browse {
   readonly path: readonly string[];
 }
 
+/**
+ * Find objects by name across connections.
+ *
+ * Separate from `browse` rather than a flag on it because the two have
+ * different shapes: `browse` is one level of one path and the tree asks for it
+ * a node at a time, while this reaches arbitrarily deep and the answer is a
+ * flat ranked list. Folding them together would mean a `browse` that
+ * sometimes returns nodes from somewhere other than the path it was given.
+ */
+export interface Search {
+  readonly op: 'search';
+  /** Connections to search. Omitted means every connection that can browse. */
+  readonly connections?: readonly string[];
+  readonly pattern: string;
+  readonly mode: SearchMode;
+  /** Defaults to table, view, column and object: the kinds that are answers. */
+  readonly kinds?: readonly BrowseNode['kind'][];
+  /** Hits to return at most. The daemon caps this. */
+  readonly limit?: number;
+}
+
 export interface Validate {
   readonly op: 'validate';
   readonly connection: string;
@@ -256,6 +278,7 @@ export type RequestBody =
   | PinResult
   | DeleteResult
   | Browse
+  | Search
   | Validate
   | SetSecret
   | VaultStatus
@@ -345,6 +368,30 @@ export interface VaultState {
   readonly unlocked: boolean;
 }
 
+/** One object a search found, with everything needed to show and use it. */
+export interface SearchHit {
+  readonly connection: string;
+  /** Path of the parent, so `path.concat(node.name)` addresses the node. */
+  readonly path: readonly string[];
+  readonly node: BrowseNode;
+}
+
+/**
+ * What a search found, and how much of the truth it is.
+ *
+ * `truncated` and `incomplete` are different admissions and a client should
+ * say so differently. Truncated means there were more hits than asked for:
+ * narrow the pattern. Incomplete means a crawl ran out of budget before it had
+ * seen everything: the hits are real but absence proves nothing.
+ */
+export interface SearchResponse {
+  readonly hits: readonly SearchHit[];
+  readonly truncated: boolean;
+  readonly incomplete: boolean;
+  /** Connections that could not be searched at all, and why. */
+  readonly failures: readonly { readonly connection: string; readonly message: string }[];
+}
+
 export interface ResponseValues {
   hello: { readonly daemonVersion: string; readonly protocol: number };
   listConnections: { readonly connections: readonly ConnectionInfo[] };
@@ -359,6 +406,7 @@ export interface ResponseValues {
   pinResult: Record<string, never>;
   deleteResult: Record<string, never>;
   browse: { readonly nodes: readonly BrowseNode[] };
+  search: SearchResponse;
   validate: { readonly diagnostics: readonly Diagnostic[] };
   setSecret: Record<string, never>;
   vaultStatus: VaultState;

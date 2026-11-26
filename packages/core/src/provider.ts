@@ -14,6 +14,7 @@
  */
 
 import type { Capabilities } from './capabilities';
+import type { SearchMode } from './search';
 import type { ConnectionSpec, FieldSpec } from './spec';
 
 export interface Column {
@@ -78,6 +79,49 @@ export interface BrowseNode {
    * you want a query that runs. A column has a name but no query of its own.
    */
   readonly query?: string;
+}
+
+/**
+ * What to look for, as a provider receives it.
+ *
+ * No connection name: a session already is one connection. The daemon fans a
+ * client's search out over the connections it chose and labels the hits.
+ */
+export interface SearchQuery {
+  readonly pattern: string;
+  readonly mode: SearchMode;
+  /** Kinds worth returning. A provider must not return others. */
+  readonly kinds: readonly BrowseNode['kind'][];
+  /**
+   * Stop after this many hits.
+   *
+   * A bound, not a page: there is no cursor and no second call. Searching a
+   * warehouse is a question about names, and an answer longer than a screen is
+   * a differently phrased question.
+   */
+  readonly limit: number;
+}
+
+/** A node a search found, and the path of its parent. */
+export interface SearchMatch {
+  readonly path: readonly string[];
+  readonly node: BrowseNode;
+}
+
+/**
+ * What a search found, and whether it got to the end of what it was looking
+ * through.
+ *
+ * `incomplete` is not optional and not a detail. Every way of searching has a
+ * bound — a crawl runs out of round trips, a metadata query runs into its
+ * `LIMIT`, an object listing stops after so many pages — and a bounded search
+ * that reports no hits has said nothing about whether any exist. A client that
+ * cannot tell those apart shows "nothing found" for "gave up", which is the
+ * one answer a search must never give wrongly.
+ */
+export interface SearchResult {
+  readonly matches: readonly SearchMatch[];
+  readonly incomplete: boolean;
 }
 
 export interface Diagnostic {
@@ -146,6 +190,21 @@ export interface Session {
   query(sql: string, options?: QueryOptions): AsyncGenerator<Chunk, QueryStats, void>;
   /** Children of a tree path. `[]` is the root. Only when `capabilities.browse`. */
   browse(path: readonly string[]): Promise<BrowseNode[]>;
+  /**
+   * Find nodes by name, anywhere under the root.
+   *
+   * Optional, and that is the point. An engine with an `information_schema`
+   * answers this in one or two round trips and the daemon must let it; an
+   * engine without one gets the daemon's own crawl over `browse`, which is
+   * correct everywhere and fast nowhere. A provider that implements this owns
+   * the whole answer, including applying `kinds` and `limit`, and including
+   * saying so when its own bound cut the answer short.
+   *
+   * Named for nodes rather than called `search` because to a search engine
+   * `search` already means running a query, and Elasticsearch's provider has
+   * a method by that name doing exactly that.
+   */
+  searchNodes?(query: SearchQuery): Promise<SearchResult>;
   /** Check a statement without scanning data. Only when `capabilities.validate`. */
   validate(sql: string): Promise<Diagnostic[]>;
   close(): Promise<void>;

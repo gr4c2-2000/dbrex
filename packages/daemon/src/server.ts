@@ -20,16 +20,25 @@ import {
   DbRexError,
   PROTOCOL_VERSION,
   applyRowLimit,
+  compileMatcher,
+  scoreObject,
   originOfRole,
   isAbortError,
   isInteractionReply,
+  messageOf,
+  rank,
   type ClientMessage,
   type ConnectionInfo,
   type WorkspaceInfo,
   type DaemonMessage,
   type Provider,
   type ProviderInfo,
+  type BrowseNode,
   type Request,
+  type Search,
+  type SearchHit,
+  type SearchQuery,
+  type SearchResponse,
   type SettingsPatch,
   type ResponseValues,
   type ResultSummary as WireResultSummary,
@@ -39,9 +48,24 @@ import { workspaceFile, type ConnectionRegistry, type RegisteredConnection } fro
 import type { Logger } from './log';
 import type { ProviderRegistry } from './providers/registry';
 import type { SecretResolver } from './secrets';
+import { crawlSearch } from './search';
 import type { SessionPool } from './sessions';
 import type { ResultStore, ResultSummary } from './store/results';
 import type { Vault } from './vault';
+
+/**
+ * Kinds a search answers with when the client does not say.
+ *
+ * A database or a schema is a place, not an answer, so neither is here.
+ * Neither is a column: finding one means reading every column of every table
+ * in a catalog, which is the one metadata query heavy enough to queue behind
+ * real work on a busy cluster. A client that wants columns asks for them.
+ */
+const DEFAULT_SEARCH_KINDS: readonly BrowseNode['kind'][] = ['table', 'view', 'object'];
+/** Hits returned when the client does not say. A screenful, ranked. */
+const DEFAULT_SEARCH_LIMIT = 100;
+/** The most any client may ask for: beyond this, the pattern is the problem. */
+const MAX_SEARCH_LIMIT = 500;
 
 export interface ServerDeps {
   readonly socketPath: string;
@@ -345,6 +369,9 @@ export class Server {
         return { nodes: await session.browse(request.path) };
       }
 
+      case 'search':
+        return this.search(client, request);
+
       case 'validate': {
         const connection = this.resolve(client, request.connection);
         const { session, provider } = await this.deps.sessions.acquire(connection);
@@ -484,6 +511,63 @@ export class Server {
       shown++;
     }
     return shown;
+  }
+
+  /**
+   * Find objects by name, over one connection or over the ones already open.
+   *
+   * Naming connections searches exactly those and opens them if needed, since
+   * asking for a connection by name is consent to connect to it. Naming none
+   * searches what is already connected and reports the rest as skipped —
+   * typing in a search box must never be the thing that launches a browser
+   * login on five clusters.
+   */
+  private async search(client: Client, request: Search): Promise<SearchResponse> {
+    const kinds = request.kinds ?? DEFAULT_SEARCH_KINDS;
+    const limit = Math.min(Math.max(request.limit ?? DEFAULT_SEARCH_LIMIT, 1), MAX_SEARCH_LIMIT);
+    // Compiled once and before anything is opened: a broken regex is the
+    // user's own keystroke and deserves an answer without a round trip.
+    const matcher = compileMatcher(request.pattern, request.mode);
+
+    const named = request.connections !== undefined;
+    const targets: readonly string[] = named
+      ? request.connections!
+      : this.deps.connections.visible(client.workspace, inlineScope(client)).map(c => c.spec.name);
+
+    const hits: SearchHit[] = [];
+    const failures: { connection: string; message: string }[] = [];
+    let incomplete = false;
+
+    for (const name of targets) {
+      try {
+        // Resolved inside the loop: one name that does not exist is one
+        // failure in the list, not a search that answers nothing.
+        const connection = this.resolve(client, name);
+        if (!this.deps.sessions.providerFor(connection).capabilities.browse) continue;
+        if (!named && !this.deps.sessions.isOpen(connection)) {
+          failures.push({ connection: name, message: 'not connected — expand it in the tree, or search this connection by name' });
+          continue;
+        }
+
+        const { session } = await this.deps.sessions.acquire(connection);
+        const query: SearchQuery = { pattern: request.pattern, mode: request.mode, kinds, limit };
+        const found = session.searchNodes !== undefined
+          ? await session.searchNodes(query)
+          : await crawlSearch(session, query);
+        if (found.incomplete) incomplete = true;
+        for (const match of found.matches) hits.push({ connection: name, path: match.path, node: match.node });
+      } catch (e) {
+        const error = DbRexError.is(e) ? e : new DbRexError('internal', messageOf(e));
+        this.deps.logger.warn(`search ${name}: ${error.code}: ${error.message}`);
+        failures.push({ connection: name, message: error.message });
+      }
+    }
+
+    // Ranked across connections, not within each: the best answer to `events`
+    // is the closest name anywhere, and a per-connection cut would hide it
+    // behind a worse hit from whichever connection was asked first.
+    const ranked = rank(hits, hit => scoreObject(matcher, hit.path, hit.node.name), limit);
+    return { hits: ranked, truncated: hits.length > ranked.length, incomplete, failures };
   }
 
   private resolve(client: Client, name: string): RegisteredConnection {

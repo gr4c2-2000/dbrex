@@ -18,8 +18,12 @@ import { createClient, type ClickHouseClient, type ClickHouseSettings } from '@c
 import {
   DbRexError,
   capabilities,
+  compileMatcher,
   isAbortError,
+  likeFor,
   Options,
+  rank,
+  scoreObject,
   splitSql,
   type BrowseNode,
   type Capabilities,
@@ -34,6 +38,9 @@ import {
   type ProviderIo,
   type QueryOptions,
   type QueryStats,
+  type SearchMatch,
+  type SearchQuery,
+  type SearchResult,
   type Session,
 } from '@dbrex/core';
 
@@ -91,6 +98,20 @@ export function quoteClickhouseIdent(name: string): string {
 const SYSTEM_DATABASES = ['system', 'information_schema', 'INFORMATION_SCHEMA'];
 
 /**
+ * The engine's own databases, hidden from the tree and from search alike.
+ *
+ * The column differs by metadata table — `system.databases` calls it `name`,
+ * `system.tables` and `system.columns` call it `database` — but the rule and
+ * the bound parameters are the same one.
+ */
+function systemDatabaseFilter(column: string): { predicate: string; params: Record<string, string> } {
+  return {
+    predicate: `${column} NOT IN (${SYSTEM_DATABASES.map((_, i) => `{sys${i}:String}`).join(', ')})`,
+    params: Object.fromEntries(SYSTEM_DATABASES.map((name, i) => [`sys${i}`, name])),
+  };
+}
+
+/**
  * Introspection SQL for one level of the tree, with the identifiers bound as
  * query parameters. The old `schemaQuery` pasted them into the statement after
  * doubling quotes, which is not how ClickHouse escapes a string literal.
@@ -100,11 +121,12 @@ export function clickhouseBrowseQuery(
 ): { sql: string; params: Record<string, string> } {
   const [database, table] = path;
   if (database === undefined) {
+    const system = systemDatabaseFilter('name');
     return {
       sql: `SELECT name FROM system.databases
-            WHERE name NOT IN (${SYSTEM_DATABASES.map((_, i) => `{sys${i}:String}`).join(', ')})
+            WHERE ${system.predicate}
             ORDER BY name`,
-      params: Object.fromEntries(SYSTEM_DATABASES.map((name, i) => [`sys${i}`, name])),
+      params: system.params,
     };
   }
   if (table === undefined) {
@@ -124,36 +146,163 @@ export function clickhouseBrowseQuery(
   throw new DbRexError('not_found', `clickhouse has nothing below a column, asked for ${path.join('.')}`);
 }
 
+// One builder per level, so `browse` and `searchNodes` cannot drift: a hit has
+// to carry the same `insert` and `query` as the node the tree would have shown
+// for the same object, or clicking the two does different things.
+
+function databaseNode(name: string): BrowseNode {
+  return { kind: 'database', name, hasChildren: true, insert: quoteClickhouseIdent(name) };
+}
+
+function relationNode(database: string, name: string, engine: string): BrowseNode {
+  const qualified = `${quoteClickhouseIdent(database)}.${quoteClickhouseIdent(name)}`;
+  return {
+    kind: engine.endsWith('View') ? 'view' : 'table',
+    name,
+    detail: engine,
+    hasChildren: true,
+    insert: qualified,
+    query: `SELECT *\nFROM ${qualified}\nLIMIT 100`,
+  };
+}
+
+function columnNode(name: string, type: string): BrowseNode {
+  return { kind: 'column', name, detail: type, hasChildren: false, insert: quoteClickhouseIdent(name) };
+}
+
 /** Shape introspection rows into tree nodes. Mirrors `clickhouseBrowseQuery`. */
 export function clickhouseBrowseNodes(
   path: readonly string[],
   rows: readonly (readonly unknown[])[],
 ): BrowseNode[] {
   const [database] = path;
-  if (database === undefined) {
-    return rows.map(r => {
-      const name = String(r[0]);
-      return { kind: 'database', name, hasChildren: true, insert: quoteClickhouseIdent(name) };
-    });
+  if (database === undefined) return rows.map(r => databaseNode(String(r[0])));
+  if (path.length === 1) return rows.map(r => relationNode(database, String(r[0]), String(r[1] ?? '')));
+  return rows.map(r => columnNode(String(r[0]), String(r[1] ?? '')));
+}
+
+/**
+ * Names one search may pull out of a metadata table.
+ *
+ * A fuzzy pattern is pushed down as a `LIKE` and the server ships almost
+ * nothing, but a regex cannot be expressed as one — the names have to come over
+ * the wire to be matched here, and `system.columns` on a real warehouse holds
+ * hundreds of thousands of rows. 20 000 names is a megabyte or two of JSON and
+ * well under a millisecond of scoring, while being more names than anyone
+ * browses: a cluster where the wanted name sorts past the 20 000th is one where
+ * the pattern, not the bound, is the thing to fix. It applies in fuzzy mode too,
+ * because a one-character pattern is a `LIKE` that admits everything, and
+ * because the prefilter matches the qualified name and so deliberately admits
+ * more than the final filter keeps.
+ */
+export const SEARCH_SCAN_ROWS = 20_000;
+
+/**
+ * One metadata query for a search, with the pattern bound as a parameter.
+ *
+ * `like` is `likeFor`'s answer: a `LIKE` pattern in fuzzy mode, `undefined` for
+ * a regex, which has no SQL equivalent and so gets no name predicate at all.
+ * `system.tables`/`system.columns` rather than `information_schema`, matching
+ * `clickhouseBrowseQuery`, which is also why the system databases are hidden
+ * here — a hit the tree would never show is a hit nobody can click.
+ *
+ * The `LIKE` is matched against the *qualified* name rather than the bare one,
+ * as in the Trino provider: fuzzy matching accepts a pattern that spans the
+ * database and the table — `analyticspreb` reaching `analytics.prebidsold` —
+ * and a prefilter on `name` alone would silently drop exactly those hits.
+ * Matching the concatenation admits a superset of what `scoreObject` accepts,
+ * which is the only safe direction for a prefilter to err in.
+ *
+ * No `ESCAPE` clause, unlike Trino: ClickHouse's `LIKE` already reads the
+ * backslash `likeFor` escapes with as its escape character, and the syntax has
+ * no room to say so again.
+ */
+export function clickhouseSearchQuery(
+  level: 'relation' | 'column',
+  like: string | undefined,
+): { sql: string; params: Record<string, string> } {
+  const system = systemDatabaseFilter('database');
+  const params: Record<string, string> = { ...system.params };
+  const qualified = level === 'relation'
+    ? "concat(database, '.', name)"
+    : "concat(database, '.', table, '.', name)";
+  let named = '';
+  if (like !== undefined) {
+    named = ` AND ${qualified} LIKE {pattern:String}`;
+    params['pattern'] = like;
   }
-  if (path.length === 1) {
-    return rows.map(r => {
-      const name = String(r[0]);
-      const engine = String(r[1] ?? '');
-      return {
-        kind: engine.endsWith('View') ? 'view' : 'table',
-        name,
-        detail: engine,
-        hasChildren: true,
-        insert: `${quoteClickhouseIdent(database)}.${quoteClickhouseIdent(name)}`,
-        query: `SELECT *\nFROM ${quoteClickhouseIdent(database)}.${quoteClickhouseIdent(name)}\nLIMIT 100`,
-      };
-    });
+  // `ORDER BY` makes the cut deterministic, which matters because `rank` is
+  // stable and the order rows arrive in decides ties.
+  if (level === 'relation') {
+    return {
+      sql: `SELECT database, name, engine FROM system.tables
+            WHERE ${system.predicate}${named}
+            ORDER BY database, name
+            LIMIT ${SEARCH_SCAN_ROWS}`,
+      params,
+    };
   }
-  return rows.map(r => {
-    const name = String(r[0]);
-    return { kind: 'column', name, detail: String(r[1] ?? ''), hasChildren: false, insert: quoteClickhouseIdent(name) };
-  });
+  return {
+    sql: `SELECT database, table, name, type FROM system.columns
+          WHERE ${system.predicate}${named}
+          ORDER BY database, table, name
+          LIMIT ${SEARCH_SCAN_ROWS}`,
+    params,
+  };
+}
+
+/**
+ * Find nodes by name in one round trip per level that was asked for.
+ *
+ * `run` is the session's own introspection reader, injected so the SQL this
+ * issues can be driven from a test without a server.
+ *
+ * `scoreObject` does the final filtering rather than the `LIKE`: the `LIKE` is
+ * only a prefilter, and the rule that a hit must reach into the object's own
+ * name lives in one place for every provider.
+ */
+export async function clickhouseSearch(
+  run: (sql: string, params: Record<string, string>) => Promise<unknown[][]>,
+  query: SearchQuery,
+): Promise<SearchResult> {
+  const matcher = compileMatcher(query.pattern, query.mode);
+  const like = likeFor(query.pattern, query.mode);
+  const found: SearchMatch[] = [];
+  // A query that returned exactly its `LIMIT` is a query that hit it, and the
+  // rows beyond it were never looked at.
+  let incomplete = false;
+
+  if (query.kinds.includes('table') || query.kinds.includes('view')) {
+    const { sql, params } = clickhouseSearchQuery('relation', like);
+    const rows = await run(sql, params);
+    if (rows.length >= SEARCH_SCAN_ROWS) incomplete = true;
+    for (const row of rows) {
+      const database = String(row[0]);
+      const node = relationNode(database, String(row[1]), String(row[2] ?? ''));
+      // A view is only a hit when views were asked for, and a table only when
+      // tables were: the engine stores both in `system.tables`.
+      if (query.kinds.includes(node.kind)) found.push({ path: [database], node });
+    }
+  }
+
+  // Columns are a second round trip against by far the largest metadata table,
+  // so they are only read when a column could be part of the answer.
+  if (query.kinds.includes('column')) {
+    const { sql, params } = clickhouseSearchQuery('column', like);
+    const rows = await run(sql, params);
+    if (rows.length >= SEARCH_SCAN_ROWS) incomplete = true;
+    for (const row of rows) {
+      found.push({
+        path: [String(row[0]), String(row[1])],
+        node: columnNode(String(row[2]), String(row[3] ?? '')),
+      });
+    }
+  }
+
+  return {
+    matches: rank(found, match => scoreObject(matcher, match.path, match.node.name), query.limit),
+    incomplete,
+  };
 }
 
 /** The first two rows of `JSONCompactEachRowWithNamesAndTypes`. */
@@ -381,6 +530,14 @@ class ClickhouseSession implements Session {
   async browse(path: readonly string[]): Promise<BrowseNode[]> {
     const { sql, params } = clickhouseBrowseQuery(path);
     return clickhouseBrowseNodes(path, await this.rows(sql, params));
+  }
+
+  /**
+   * `system.tables` and `system.columns` answer this in one round trip per
+   * level, so the daemon never has to crawl a warehouse one `browse` at a time.
+   */
+  async searchNodes(query: SearchQuery): Promise<SearchResult> {
+    return clickhouseSearch((sql, params) => this.rows(sql, params), query);
   }
 
   /**

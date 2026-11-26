@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DbRexError, validateOptions, type ErrorCode, type FieldSpec } from '@dbrex/core';
+import { DbRexError, validateOptions, type ErrorCode, type FieldSpec, type SearchQuery } from '@dbrex/core';
 import {
   classifyClickhouseError,
   clickhouseBrowseNodes,
@@ -7,9 +7,11 @@ import {
   clickhouseError,
   clickhousePosition,
   clickhouseProvider,
+  clickhouseSearch,
   clickhouseSettings,
   columnsOfHeader,
   quoteClickhouseIdent,
+  SEARCH_SCAN_ROWS,
 } from '../src/providers/clickhouse';
 
 function field(name: string): FieldSpec | undefined {
@@ -290,5 +292,182 @@ describe('the driver giving up on its own', () => {
       code: '241',
     });
     expect(classifyClickhouseError(serverSide)).not.toBe('timeout');
+  });
+});
+
+describe('searching for names', () => {
+  interface Issued {
+    readonly sql: string;
+    readonly params: Record<string, string>;
+  }
+
+  /**
+   * A stand-in for the session's own `rows`: it records the statement it was
+   * handed and answers from whichever metadata table that statement names.
+   */
+  function reader(answers: { tables?: unknown[][]; columns?: unknown[][] }): {
+    run: (sql: string, params: Record<string, string>) => Promise<unknown[][]>;
+    issued: Issued[];
+  } {
+    const issued: Issued[] = [];
+    return {
+      issued,
+      run: async (sql: string, params: Record<string, string>) => {
+        issued.push({ sql, params });
+        return (sql.includes('system.columns') ? answers.columns : answers.tables) ?? [];
+      },
+    };
+  }
+
+  const ask = (over: Partial<SearchQuery> = {}): SearchQuery => ({
+    pattern: 'preb',
+    mode: 'fuzzy',
+    kinds: ['table', 'view', 'column', 'object'],
+    limit: 100,
+    ...over,
+  });
+
+  it('finds a table by a fuzzy pattern, under the path browse would take', async () => {
+    const { run, issued } = reader({ tables: [['analytics', 'prebidsold_ab_deep', 'MergeTree']] });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ kinds: ['table', 'view'] }));
+
+    // The node is the one the tree shows for that table, not a lookalike.
+    expect(found).toEqual([{
+      path: ['analytics'],
+      node: clickhouseBrowseNodes(['analytics'], [['prebidsold_ab_deep', 'MergeTree']])[0],
+    }]);
+    // `path.concat(node.name)` is how the daemon addresses a hit, so it has to
+    // be a path `browse` accepts.
+    expect(clickhouseBrowseQuery([...found[0]!.path, found[0]!.node.name]).params)
+      .toEqual({ database: 'analytics', table: 'prebidsold_ab_deep' });
+    expect(issued).toHaveLength(1);
+  });
+
+  it('pushes the fuzzy pattern into the SQL as a bound LIKE prefilter', async () => {
+    const { run, issued } = reader({ tables: [], columns: [] });
+
+    await clickhouseSearch(run, ask({ pattern: 'a%b' }));
+
+    expect(issued.map(i => i.sql.includes('system.tables'))).toEqual([true, false]);
+    // Against the qualified name, not the bare one: a fuzzy pattern may span
+    // the database and the table, and a prefilter on `name` alone would drop
+    // those hits. See the same choice in the Trino provider.
+    expect(issued[0]?.sql).toContain("concat(database, '.', name) LIKE {pattern:String}");
+    expect(issued[1]?.sql).toContain("concat(database, '.', table, '.', name) LIKE {pattern:String}");
+    for (const { sql, params } of issued) {
+      // The pattern is a keystroke: it is bound rather than pasted into the
+      // statement, and `likeFor` has escaped the wildcards it contains.
+      expect(sql).not.toContain('a%b');
+      expect(params['pattern']).toBe('%a%\\%%b%');
+    }
+  });
+
+  it('keeps a hit whose pattern spans the database and the table', async () => {
+    // What the qualified prefilter is for: `name LIKE '%a%n%a%l%…%'` would not
+    // admit this row at all, and the hit the user was typing towards would be
+    // gone before anything got scored.
+    const { run, issued } = reader({ tables: [['analytics', 'prebidsold', 'MergeTree']] });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: 'analyticspreb', kinds: ['table'] }));
+
+    expect(found.map(m => [m.path, m.node.name])).toEqual([[['analytics'], 'prebidsold']]);
+    expect(issued[0]?.params['pattern']).toBe('%a%n%a%l%y%t%i%c%s%p%r%e%b%');
+  });
+
+  it('ships no name predicate for a regex but still bounds the scan', async () => {
+    const { run, issued } = reader({
+      tables: [['lake', 'prebid_sold', 'MergeTree'], ['lake', 'stg_prebid_sold', 'MergeTree']],
+    });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: '^prebid_', mode: 'regex', kinds: ['table'] }));
+
+    expect(found.map(m => m.node.name)).toEqual(['prebid_sold']);
+    expect(issued).toHaveLength(1);
+    for (const { sql, params } of issued) {
+      expect(sql).not.toContain('LIKE');
+      expect(sql).toContain(`LIMIT ${SEARCH_SCAN_ROWS}`);
+      expect(params['pattern']).toBeUndefined();
+    }
+  });
+
+  it('issues no column query when columns were not asked for', async () => {
+    const { run, issued } = reader({
+      tables: [['lake', 'prebid_sold', 'MergeTree']],
+      columns: [['lake', 'prebid_sold', 'prebid_id', 'UInt64']],
+    });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: 'prebid', kinds: ['table', 'view'] }));
+
+    expect(issued).toHaveLength(1);
+    expect(issued[0]?.sql).toContain('system.tables');
+    expect(found.map(m => m.node.kind)).toEqual(['table']);
+  });
+
+  it('drops a view when only tables were asked for, though both live in system.tables', async () => {
+    const { run } = reader({ tables: [['lake', 'hits', 'MergeTree'], ['lake', 'hits_v', 'View']] });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: 'hits', kinds: ['table'] }));
+
+    expect(found.map(m => m.node.name)).toEqual(['hits']);
+  });
+
+  it('places a column under its database and table, and refuses one the pattern never reached', async () => {
+    const { run } = reader({
+      tables: [['main', 'events', 'MergeTree']],
+      columns: [['main', 'events', 'payload', 'String'], ['main', 'events', 'events_count', 'UInt64']],
+    });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: 'events' }));
+
+    // `payload` is gone: searching for `events` must not return every column of
+    // a table called `events`. That rule is `scoreObject`'s, not this file's.
+    expect(found.map(m => [m.path, m.node.name])).toEqual([
+      [['main'], 'events'],
+      [['main', 'events'], 'events_count'],
+    ]);
+    expect(found[1]?.node).toEqual(clickhouseBrowseNodes(['main', 'events'], [['events_count', 'UInt64']])[0]);
+  });
+
+  it('cuts at the limit, best match first', async () => {
+    const { run } = reader({
+      tables: [
+        ['lake', 'events_staging_backup_2019', 'MergeTree'],
+        ['lake', 'events', 'MergeTree'],
+        ['lake', 'events_v2', 'MergeTree'],
+      ],
+    });
+
+    const { matches: found } = await clickhouseSearch(run, ask({ pattern: 'events', kinds: ['table'], limit: 2 }));
+
+    expect(found.map(m => m.node.name)).toEqual(['events', 'events_v2']);
+  });
+
+  it('bounds the scan server-side rather than pulling a whole cluster back', async () => {
+    // The bound is a `LIMIT` in the statement, which is the only place it can
+    // be: a stub cannot enforce the server's half of the contract, so this
+    // checks that the statement carries it and that a source which answers
+    // with far more than was asked for still cannot flood the result.
+    const tables = Array.from({ length: SEARCH_SCAN_ROWS * 2 }, (_, i) => ['lake', `events_${i}`, 'MergeTree']);
+    const { run, issued } = reader({ tables });
+
+    const { matches: found, incomplete } = await clickhouseSearch(
+      run,
+      ask({ pattern: 'events', kinds: ['table'], limit: 5 }),
+    );
+
+    expect(issued[0]?.sql).toContain(`LIMIT ${SEARCH_SCAN_ROWS}`);
+    expect(found).toHaveLength(5);
+    // A statement that came back exactly full was cut off, and saying the
+    // search was complete would turn "I stopped looking" into "it is not here".
+    expect(incomplete).toBe(true);
+  });
+
+  it('calls a search that reached the end of the metadata complete', async () => {
+    const { run } = reader({ tables: [['lake', 'events', 'MergeTree']] });
+
+    const { incomplete } = await clickhouseSearch(run, ask({ pattern: 'events', kinds: ['table'] }));
+
+    expect(incomplete).toBe(false);
   });
 });
